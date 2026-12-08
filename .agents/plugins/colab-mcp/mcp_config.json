@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "colab-mcp": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "colab-mcp",
+        "colab-mcp"
+      ],
+      "env": {}
+    }
+  }
+}

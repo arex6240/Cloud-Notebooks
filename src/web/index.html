@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Private Qwen3-14B — Cloud Chat</title>
+
+  <!-- KaTeX for LaTeX math & \boxed{} rendering -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <!-- Highlight.js dark theme for code blocks -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/styles/github-dark.min.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <button id="new-chat-btn" class="new-chat-btn" title="New chat">
+          <span class="icon">+</span>
+          <span>New chat</span>
+        </button>
+        <button id="sidebar-close-btn" class="icon-btn mobile-only" title="Close sidebar" aria-label="Close sidebar">✕</button>
+      </div>
+
+      <div class="sidebar-section-label">Conversations</div>
+      <nav id="chat-list" class="chat-list" aria-label="Conversations"></nav>
+
+      <!-- Provider Dashboard Panel -->
+      <div class="provider-panel">
+        <div class="provider-panel-head">
+          <span>GPU Provider</span>
+          <div class="provider-actions">
+            <button id="refresh-status-btn" class="mini-btn" title="Refresh provider status">↻</button>
+            <button id="register-modal-btn" class="mini-btn" title="Register / update endpoint">⚙</button>
+          </div>
+        </div>
+
+        <div id="provider-cards" class="provider-cards"></div>
+        <div id="provider-alert" class="provider-alert hidden"></div>
+      </div>
+    </aside>
+
+    <!-- Main Chat Area -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="sidebar-toggle-btn" class="icon-btn" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
+          <div class="model-title">
+            <span>Qwen3-14B Abliterated</span>
+            <span id="active-provider-pill" class="provider-pill offline">kaggle · OFFLINE</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button id="clear-chat-btn" class="ghost-btn" title="Clear current conversation">Clear</button>
+        </div>
+      </header>
+
+      <section id="messages" class="messages" aria-live="polite"></section>
+
+      <footer class="composer-wrap">
+        <form id="chat-form" class="composer">
+          <textarea
+            id="prompt-input"
+            rows="1"
+            placeholder="Message Qwen3-14B Abliterated... (Enter to send, Shift+Enter for newline)"
+            autocomplete="off"
+          ></textarea>
+          <div class="composer-controls">
+            <label class="param-pill" title="Temperature">
+              T
+              <input id="temp-input" type="number" min="0" max="2" step="0.1" value="0.7" />
+            </label>
+            <button id="stop-btn" type="button" class="send-btn stop hidden" title="Stop generating">■</button>
+            <button id="send-btn" type="submit" class="send-btn" title="Send message">↑</button>
+          </div>
+        </form>
+        <div class="composer-hint">
+          Supports Markdown, tables, code highlighting, callout boxes, and LaTeX (<code>$...$</code>, <code>$$...$$</code>, <code>\(...\)</code>, <code>\[...\]</code>).
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Register Endpoint Modal -->
+  <div id="register-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Register / Update Provider Endpoint</h3>
+        <button id="modal-close-btn" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <form id="register-form" class="modal-body">
+        <label>
+          Provider
+          <select id="reg-provider">
+            <option value="kaggle">kaggle (default)</option>
+            <option value="colab">colab</option>
+          </select>
+        </label>
+        <label>
+          Paste endpoint.json (optional — auto-fills fields below)
+          <textarea id="reg-json" rows="4" placeholder='{"base_url": "https://.../v1", "api_key": "sk-...", "model": "qwen3-14b-abliterated"}'></textarea>
+        </label>
+        <label>
+          Base URL
+          <input id="reg-url" type="url" required placeholder="https://example.trycloudflare.com/v1" />
+        </label>
+        <label>
+          API Key
+          <input id="reg-key" type="text" required placeholder="sk-..." />
+        </label>
+        <label>
+          Model Alias
+          <input id="reg-model" type="text" value="qwen3-14b-abliterated" required />
+        </label>
+        <div class="modal-footer">
+          <button type="button" id="sync-kaggle-btn" class="ghost-btn">Sync from Kaggle Datasets</button>
+          <button type="submit" class="primary-btn">Save Endpoint</button>
+        </div>
+        <div id="reg-feedback" class="reg-feedback"></div>
+      </form>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/highlight.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "name": "kaggle-mcp",
+  "displayName": "Kaggle MCP",
+  "description": "Official Kaggle MCP server for managing Kaggle notebooks, sessions, datasets, models, and competitions.",
+  "homepage": "https://www.kaggle.com/docs/mcp"
+}
