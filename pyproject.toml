@@ -26,6 +26,7 @@ dev = [
 ]
 
 [project.scripts]
+cloud-llm-init = "src.setup:main"
 cloud-llm-server = "src.server:main"
 cloud-llm-chat = "src.client:main"
 

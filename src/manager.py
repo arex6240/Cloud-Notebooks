@@ -19,10 +19,11 @@ LEGACY_ENDPOINT_PATH = ROOT_DIR / ".local" / "endpoint.json"
 DEFAULT_PROVIDER = "kaggle"
 
 
-def _load_dotenv(env_path: Path) -> None:
-    """Populate os.environ from a .env file without overriding existing vars."""
+def _load_dotenv(env_path: Path, override: bool = False) -> dict[str, str]:
+    """Load key/value pairs from a .env file into os.environ and return them."""
+    loaded: dict[str, str] = {}
     if not env_path.exists():
-        return
+        return loaded
     for raw in env_path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -31,10 +32,23 @@ def _load_dotenv(env_path: Path) -> None:
         key = key.strip()
         val = val.strip().strip('"').strip("'")
         if key:
-            os.environ.setdefault(key, val)
+            loaded[key] = val
+            if override:
+                os.environ[key] = val
+            else:
+                os.environ.setdefault(key, val)
+    return loaded
 
 
 _load_dotenv(ROOT_DIR / ".env")
+
+
+def _load_kernel_metadata(notebook_dir: Path = KAGGLE_NOTEBOOK_DIR) -> dict[str, Any]:
+    """Load kernel metadata from kernel-metadata.json, falling back to template."""
+    meta_path = notebook_dir / "kernel-metadata.json"
+    if not meta_path.exists():
+        meta_path = notebook_dir / "kernel-metadata.template.json"
+    return json.loads(meta_path.read_text(encoding="utf-8"))
 
 
 def _kaggle_username() -> str:
@@ -228,6 +242,49 @@ class ProviderManager:
             "providers": providers_status,
         }
 
+    def push_kaggle_kernel(self) -> dict[str, Any]:
+        """Push the Kaggle inference notebook via Kaggle REST API without waiting for boot."""
+        if not self.has_kaggle_creds():
+            return {
+                "ok": False,
+                "detail": "Local Kaggle credentials missing (~/.kaggle/kaggle.json or KAGGLE_USERNAME/KAGGLE_KEY).",
+            }
+        kernel_ref = _kaggle_kernel_ref()
+        if "/" not in kernel_ref:
+            return {
+                "ok": False,
+                "detail": "KAGGLE_USERNAME is not configured (set it in .env or ~/.kaggle/kaggle.json).",
+            }
+        headers, basic = self._kaggle_auth()
+        meta = _load_kernel_metadata()
+        nb_text = (KAGGLE_NOTEBOOK_DIR / meta["code_file"]).read_text(encoding="utf-8")
+        payload = {
+            "slug": kernel_ref,
+            "newTitle": meta["title"],
+            "text": nb_text,
+            "language": meta["language"],
+            "kernelType": meta["kernel_type"],
+            "isPrivate": meta["is_private"],
+            "enableGpu": meta["enable_gpu"],
+            "enableInternet": meta["enable_internet"],
+            "machineShape": meta.get("machine_shape", "NvidiaTeslaT4"),
+            "kernelExecutionType": "SaveAndRunAll",
+        }
+        resp = httpx.post(
+            "https://www.kaggle.com/api/v1/kernels/push",
+            json=payload,
+            headers=headers,
+            auth=basic,
+            timeout=60.0,
+        )
+        if resp.status_code >= 400:
+            return {"ok": False, "detail": f"HTTP {resp.status_code}: {resp.text}"}
+        return {
+            "ok": True,
+            "kernel_ref": kernel_ref,
+            "url": f"https://www.kaggle.com/code/{kernel_ref}",
+        }
+
     def boot_kaggle(self, timeout_seconds: int = 240) -> dict[str, Any]:
         """Push/run Kaggle server notebook and wait until its new endpoint is online."""
         if not self.has_kaggle_creds():
@@ -246,37 +303,11 @@ class ProviderManager:
         self.boot_error = None
         previous_started_at = kaggle_ep.get("started_at")
         try:
-            meta = json.loads((KAGGLE_NOTEBOOK_DIR / "kernel-metadata.json").read_text(encoding="utf-8"))
-            nb_text = (KAGGLE_NOTEBOOK_DIR / meta["code_file"]).read_text(encoding="utf-8")
-            kernel_ref = _kaggle_kernel_ref()
-            if "/" not in kernel_ref:
-                msg = "KAGGLE_USERNAME is not configured (set it in .env or ~/.kaggle/kaggle.json)."
-                self.boot_error = msg
-                return {"ok": False, "detail": msg}
-            k_user, k_slug = kernel_ref.split("/", 1)
-            payload = {
-                "slug": kernel_ref,
-                "newTitle": meta["title"],
-                "text": nb_text,
-                "language": meta["language"],
-                "kernelType": meta["kernel_type"],
-                "isPrivate": meta["is_private"],
-                "enableGpu": meta["enable_gpu"],
-                "enableInternet": meta["enable_internet"],
-                "machineShape": meta.get("machine_shape", "NvidiaTeslaT4"),
-                "kernelExecutionType": "SaveAndRunAll",
-            }
-            resp = httpx.post(
-                "https://www.kaggle.com/api/v1/kernels/push",
-                json=payload,
-                headers=headers,
-                auth=basic,
-                timeout=60.0,
-            )
-            if resp.status_code >= 400:
-                msg = f"HTTP {resp.status_code}: {resp.text}"
-                self.boot_error = msg
-                return {"ok": False, "detail": msg}
+            push_res = self.push_kaggle_kernel()
+            if not push_res.get("ok"):
+                self.boot_error = push_res["detail"]
+                return {"ok": False, "detail": self.boot_error}
+            k_user, k_slug = push_res["kernel_ref"].split("/", 1)
 
             deadline = time.time() + timeout_seconds
             endpoint_datasets = _kaggle_endpoint_datasets()

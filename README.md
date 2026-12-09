@@ -6,6 +6,7 @@ Run and serve a private **Qwen3-14B Abliterated (`Q4_K_M`, 8.38 GB)** model on c
 
 - `kaggle/kaggle_model_uploader.ipynb` — One-time uploader that pulls `bartowski/mlabonne_Qwen3-14B-abliterated-GGUF` directly inside Kaggle and saves it to your Private Kaggle Model (`<your-kaggle-username>/qwen3-14b-abliterated-gguf`).
 - `kaggle/kaggle_inference_server.ipynb` — Serves the private model on Kaggle `GPU T4 x2` using `llama.cpp` (`llama-server`) with an OpenAI-compatible `/v1` API exposed via a Cloudflare Quick Tunnel, and publishes the live endpoint to your Private Kaggle Dataset (`<your-kaggle-username>/cloud-llm-endpoint`).
+- `src/setup.py` — One-command setup and diagnostic CLI (`cloud-llm-init`).
 - `src/server.py` — Local FastAPI backend + Web UI (`cloud-llm-server`).
 - `src/client.py` — Minimal OpenAI-compatible CLI client for single prompts and interactive chat (`cloud-llm-chat`).
 - `colab-mcp/` — Optional upstream Colab MCP server (`https://github.com/googlecolab/colab-mcp.git`).
@@ -13,21 +14,21 @@ Run and serve a private **Qwen3-14B Abliterated (`Q4_K_M`, 8.38 GB)** model on c
 
 ---
 
-## Installation
+## Quickstart
 
 ```powershell
-# Using uv (recommended)
+# 1. Install dependencies (with uv, or use: pip install -e .)
 uv sync
-copy .env.example .env
 
-# Or using pip
-pip install -e .
-```
+# 2. Configure .env, generate kaggle/kernel-metadata.json, and verify Kaggle auth
+uv run cloud-llm-init
+# Optional: push & start the Kaggle notebook immediately:
+# uv run cloud-llm-init --push
+# Optional: validate an existing setup:
+# uv run cloud-llm-init --check
 
-Start the local Web UI & API server (`http://127.0.0.1:8787`):
-```powershell
+# 3. Start the local Web UI & API server (http://127.0.0.1:8787)
 uv run cloud-llm-server
-# or: python src/server.py
 ```
 
 ---
@@ -35,8 +36,8 @@ uv run cloud-llm-server
 ## Turning the Kaggle Server On & Off
 
 ### Turn On
-1. Copy `.env.example` to `.env` and fill in your `KAGGLE_USERNAME` and `KAGGLE_API_TOKEN`.
-2. Open `https://www.kaggle.com/code/<your-kaggle-username>/qwen3-14b-abliterated-server`
+1. Run `uv run cloud-llm-init` (or copy `.env.example` to `.env` and fill in your `KAGGLE_USERNAME` and `KAGGLE_API_TOKEN`).
+2. Open `https://www.kaggle.com/code/<your-kaggle-username>/qwen3-14b-abliterated-server` (or push it with `uv run cloud-llm-init --push`).
 3. Click **Save Version → Save & Run All** (ensure **GPU T4 x2** and **Internet** are enabled, and `KAGGLE_USERNAME` / `KAGGLE_KEY` are toggled on under **Add-ons → Secrets**).
 4. Wait ~1–2 minutes for `llama-server` and `cloudflared` to boot. The live URL and API key are automatically published to `<your-kaggle-username>/cloud-llm-endpoint`.
 
