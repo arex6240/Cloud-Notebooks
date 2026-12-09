@@ -7,6 +7,7 @@ name = "cloud-notebooks"
 version = "0.1.0"
 description = "Run and serve a private OpenAI-compatible LLM on Kaggle and Google Colab GPUs."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

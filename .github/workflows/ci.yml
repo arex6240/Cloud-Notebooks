@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run unit tests
+        run: uv run --no-sync pytest -v
+
+      - name: Verify CLI entry points and syntax
+        run: |
+          uv run --no-sync python -m compileall -q src tests
+          uv run --no-sync cloud-llm-init --help
+          uv run --no-sync cloud-llm-chat --help
+
+      - name: Check tracked files for hardcoded Kaggle tokens
+        run: |
+          if git grep -nE "KGAT_[A-Za-z0-9]{16,}" -- ':!.env.example'; then
+            echo "Found hardcoded Kaggle API token in tracked files!"
+            exit 1
+          fi
