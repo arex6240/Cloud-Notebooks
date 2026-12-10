@@ -1,19 +1,22 @@
-"""Provider management and OpenAI-compatible routing for Kaggle and Colab."""
+"""Kaggle notebook management and OpenAI-compatible inference."""
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
+import re
+import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
 import httpx
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-KAGGLE_NOTEBOOK_DIR = ROOT_DIR / "kaggle"
+_PROJECT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = (Path(os.environ["CLOUD_NOTEBOOKS_HOME"]).expanduser() if os.environ.get("CLOUD_NOTEBOOKS_HOME") else
+            _PROJECT_DIR if (_PROJECT_DIR / "pyproject.toml").exists() else
+            Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share")) / "Cloud-Notebooks")
+KAGGLE_NOTEBOOK_DIR = Path(__file__).resolve().parent / "resources"
 DEFAULT_PROVIDERS_PATH = ROOT_DIR / ".local" / "providers.json"
 LEGACY_ENDPOINT_PATH = ROOT_DIR / ".local" / "endpoint.json"
 DEFAULT_PROVIDER = "kaggle"
@@ -45,7 +48,8 @@ _load_dotenv(ROOT_DIR / ".env")
 
 def _load_kernel_metadata(notebook_dir: Path = KAGGLE_NOTEBOOK_DIR) -> dict[str, Any]:
     """Load kernel metadata from kernel-metadata.json, falling back to template."""
-    meta_path = notebook_dir / "kernel-metadata.json"
+    meta_path = (ROOT_DIR / ".local" / "kernel-metadata.json" if notebook_dir == KAGGLE_NOTEBOOK_DIR
+                 else notebook_dir / "kernel-metadata.json")
     if not meta_path.exists():
         meta_path = notebook_dir / "kernel-metadata.template.json"
     return json.loads(meta_path.read_text(encoding="utf-8"))
@@ -78,24 +82,12 @@ def _kaggle_kernel_ref() -> str:
 
 
 def _kaggle_endpoint_datasets() -> dict[str, str]:
-    """Resolve Kaggle/Colab endpoint dataset slugs from env vars."""
+    """Resolve the Kaggle endpoint dataset slug."""
     user = _kaggle_username()
     kaggle_ds = os.environ.get("KAGGLE_ENDPOINT_DATASET", "cloud-llm-endpoint").strip()
-    colab_ds = os.environ.get("KAGGLE_COLAB_ENDPOINT_DATASET", "cloud-llm-endpoint-colab").strip()
     if user and "/" not in kaggle_ds:
         kaggle_ds = f"{user}/{kaggle_ds}"
-    if user and "/" not in colab_ds:
-        colab_ds = f"{user}/{colab_ds}"
-    return {"kaggle": kaggle_ds, "colab": colab_ds}
-
-
-@dataclass
-class SwitchResult:
-    """Outcome of a provider switch attempt."""
-
-    active: str
-    default: str
-    shutdown: dict[str, dict[str, Any]]
+    return {"kaggle": kaggle_ds}
 
 
 class ProviderError(RuntimeError):
@@ -103,12 +95,13 @@ class ProviderError(RuntimeError):
 
 
 class ProviderManager:
-    """Manages Kaggle/Colab endpoints, exclusivity checks, and inference calls."""
+    """Manages the Kaggle endpoint and inference calls."""
 
     def __init__(self, providers_path: Path = DEFAULT_PROVIDERS_PATH) -> None:
         self.providers_path = providers_path
         self.booting_provider: str | None = None
         self.boot_error: str | None = None
+        self._registry_lock = threading.RLock()
 
     @staticmethod
     def _kaggle_auth() -> tuple[dict[str, str], tuple[str, str] | None]:
@@ -117,8 +110,12 @@ class ProviderManager:
         if not tok:
             for p in (Path.home() / ".kaggle" / "access_token", Path.home() / ".config" / "kaggle" / "access_token"):
                 if p.exists():
-                    tok = p.read_text(encoding="utf-8").strip()
-                    break
+                    try:
+                        tok = p.read_text(encoding="utf-8").strip()
+                    except OSError:
+                        continue
+                    if tok:
+                        break
         if tok:
             return {"Authorization": f"Bearer {tok}"}, None
 
@@ -127,9 +124,12 @@ class ProviderManager:
             return {}, (ku, kk)
         for p in (Path.home() / ".kaggle" / "kaggle.json", Path.home() / ".config" / "kaggle" / "kaggle.json"):
             if p.exists():
-                d = json.loads(p.read_text(encoding="utf-8"))
-                if d.get("username") and d.get("key"):
-                    return {}, (d["username"], d["key"])
+                try:
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    if d.get("username") and d.get("key"):
+                        return {}, (d["username"], d["key"])
+                except (OSError, ValueError, AttributeError):
+                    continue
         return {}, None
 
     @staticmethod
@@ -142,19 +142,20 @@ class ProviderManager:
         """Load provider registry from disk, legacy endpoint.json, or env vars."""
         if config_path:
             data = json.loads(config_path.read_text(encoding="utf-8"))
-            name = str(data.get("provider", "custom")).lower()
+            name = DEFAULT_PROVIDER
             return {"default": name, "active": name, "providers": {name: data}}
 
         if self.providers_path.exists():
             reg = json.loads(self.providers_path.read_text(encoding="utf-8"))
-            reg.setdefault("default", DEFAULT_PROVIDER)
-            reg.setdefault("active", reg["default"])
+            # Keep legacy entries on disk, but never select a retired provider.
+            reg["default"] = DEFAULT_PROVIDER
+            reg["active"] = DEFAULT_PROVIDER
             reg.setdefault("providers", {})
             return reg
 
         if LEGACY_ENDPOINT_PATH.exists():
             data = json.loads(LEGACY_ENDPOINT_PATH.read_text(encoding="utf-8"))
-            name = str(data.get("provider", DEFAULT_PROVIDER)).lower()
+            name = DEFAULT_PROVIDER
             return {"default": DEFAULT_PROVIDER, "active": name, "providers": {name: data}}
 
         base_url = os.environ.get("LLM_BASE_URL", "").rstrip("/")
@@ -162,9 +163,9 @@ class ProviderManager:
         model = os.environ.get("LLM_MODEL", "qwen3-14b-abliterated")
         if base_url and api_key:
             return {
-                "default": "env",
-                "active": "env",
-                "providers": {"env": {"base_url": base_url, "api_key": api_key, "model": model}},
+                "default": DEFAULT_PROVIDER,
+                "active": DEFAULT_PROVIDER,
+                "providers": {DEFAULT_PROVIDER: {"base_url": base_url, "api_key": api_key, "model": model}},
             }
 
         return {"default": DEFAULT_PROVIDER, "active": DEFAULT_PROVIDER, "providers": {}}
@@ -172,7 +173,9 @@ class ProviderManager:
     def save_registry(self, registry: dict[str, Any]) -> None:
         """Persist provider registry to disk."""
         self.providers_path.parent.mkdir(parents=True, exist_ok=True)
-        self.providers_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+        temp_path = self.providers_path.with_suffix(".tmp")
+        temp_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+        temp_path.replace(self.providers_path)
 
     def register_endpoint(
         self,
@@ -183,15 +186,14 @@ class ProviderManager:
     ) -> dict[str, Any]:
         """Insert or update a provider endpoint while preserving Kaggle as default."""
         name = str(provider_name or endpoint.get("provider") or DEFAULT_PROVIDER).lower()
-        reg = self.load_registry()
-        reg.setdefault("providers", {})[name] = endpoint
-        reg.setdefault("default", DEFAULT_PROVIDER)
-        if set_default:
-            reg["default"] = name
-        if set_active or "active" not in reg:
-            reg["active"] = name if set_active else reg.get("default", DEFAULT_PROVIDER)
-        self.save_registry(reg)
-        return reg
+        if name != DEFAULT_PROVIDER:
+            raise ProviderError("Only Kaggle endpoints are supported.")
+        with self._registry_lock:
+            reg = self.load_registry()
+            reg.setdefault("providers", {})[name] = endpoint
+            reg["default"] = reg["active"] = DEFAULT_PROVIDER
+            self.save_registry(reg)
+            return reg
 
     def register_endpoint_file(
         self,
@@ -227,6 +229,8 @@ class ProviderManager:
         reg = self.load_registry()
         providers_status: dict[str, dict[str, Any]] = {}
         for name, ep in reg.get("providers", {}).items():
+            if name != DEFAULT_PROVIDER:
+                continue
             providers_status[name] = {
                 "online": self.check_health(ep, timeout=timeout),
                 "base_url": ep.get("base_url", ""),
@@ -242,7 +246,7 @@ class ProviderManager:
             "providers": providers_status,
         }
 
-    def push_kaggle_kernel(self) -> dict[str, Any]:
+    def push_kaggle_kernel(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """Push the Kaggle inference notebook via Kaggle REST API without waiting for boot."""
         if not self.has_kaggle_creds():
             return {
@@ -257,7 +261,23 @@ class ProviderManager:
             }
         headers, basic = self._kaggle_auth()
         meta = _load_kernel_metadata()
-        nb_text = (KAGGLE_NOTEBOOK_DIR / meta["code_file"]).read_text(encoding="utf-8")
+        notebook = json.loads((KAGGLE_NOTEBOOK_DIR / meta["code_file"]).read_text(encoding="utf-8"))
+        config = settings or {}
+        # Embed only non-secret runtime settings. Kaggle credentials stay in Kaggle Secrets.
+        runtime = {
+            "CLOUD_IDLE_TIMEOUT_SECONDS": str(int(config.get("idle_seconds", 900))),
+            "CLOUD_MAX_SESSION_SECONDS": str(int(config.get("max_session_seconds", 7200))),
+            "KAGGLE_ENDPOINT_DATASET": _kaggle_endpoint_datasets()["kaggle"].split("/", 1)[-1],
+            "KAGGLE_MODEL_SLUG": os.environ.get("KAGGLE_MODEL_SLUG", "qwen3-14b-abliterated-gguf"),
+        }
+        notebook["cells"].insert(0, {"cell_type": "code", "execution_count": None, "metadata": {},
+                                     "outputs": [], "source": [
+                                         "import os, time, threading\n", f"os.environ.update({runtime!r})\n",
+                                         "_cloud_boot_start = time.monotonic()\n",
+                                         "def _cloud_expire():\n    print('Maximum session duration reached.', flush=True)\n    os._exit(1)\n",
+                                         "_cloud_watchdog = threading.Timer(int(os.environ['CLOUD_MAX_SESSION_SECONDS']), _cloud_expire)\n",
+                                         "_cloud_watchdog.daemon = True\n", "_cloud_watchdog.start()\n"]})
+        nb_text = json.dumps(notebook)
         payload = {
             "slug": kernel_ref,
             "newTitle": meta["title"],
@@ -278,14 +298,48 @@ class ProviderManager:
             timeout=60.0,
         )
         if resp.status_code >= 400:
-            return {"ok": False, "detail": f"HTTP {resp.status_code}: {resp.text}"}
+            return {"ok": False, "detail": f"Kaggle notebook submission returned HTTP {resp.status_code}."}
+        try:
+            result = resp.json()
+        except ValueError:
+            return {"ok": False, "uncertain": True, "detail": "Kaggle returned an unreadable submission response. Check the notebook before retrying."}
+        if not isinstance(result, dict):
+            return {"ok": False, "uncertain": True, "detail": "Kaggle returned an unexpected submission response. Check the notebook before retrying."}
+        if result.get("error"):
+            return {"ok": False, "detail": "Kaggle rejected the notebook submission. Check the notebook settings and credentials."}
         return {
             "ok": True,
             "kernel_ref": kernel_ref,
             "url": f"https://www.kaggle.com/code/{kernel_ref}",
         }
 
-    def boot_kaggle(self, timeout_seconds: int = 240) -> dict[str, Any]:
+    def kernel_status(self) -> dict[str, str]:
+        """Return a confirmed Kaggle state, not an inference from tunnel health."""
+        ref = _kaggle_kernel_ref()
+        headers, basic = self._kaggle_auth()
+        if "/" not in ref or not (headers or basic):
+            return {"state": "UNKNOWN", "detail": "Kaggle credentials or username are missing."}
+        user, slug = ref.split("/", 1)
+        try:
+            response = httpx.get("https://www.kaggle.com/api/v1/kernels/status",
+                                 params={"userName": user, "kernelSlug": slug},
+                                 headers=headers, auth=basic, timeout=15.0)
+            if response.status_code == 404:
+                return {"state": "NOT_FOUND"}
+            if response.status_code != 200:
+                return {"state": "UNKNOWN", "detail": f"Kaggle status returned HTTP {response.status_code}."}
+            raw = str(response.json().get("status", "")).split(".")[-1]
+            normalized = re.sub(r"[^a-z0-9]", "", raw.lower())
+            state = {
+                "cancelacknowledged": "CANCEL_ACKNOWLEDGED", "cancelrequested": "CANCEL_REQUESTED",
+                "newscript": "NEW_SCRIPT",
+            }.get(normalized, raw.upper())
+            return {"state": state or "UNKNOWN"}
+        except (httpx.HTTPError, ValueError):
+            return {"state": "UNKNOWN", "detail": "Could not contact Kaggle to check the notebook."}
+
+    def boot_kaggle(self, timeout_seconds: int = 600, *, settings: dict[str, Any] | None = None,
+                    on_stage=None, cancelled=None) -> dict[str, Any]:
         """Push/run Kaggle server notebook and wait until its new endpoint is online."""
         if not self.has_kaggle_creds():
             msg = "Local Kaggle credentials missing (~/.kaggle/kaggle.json or KAGGLE_USERNAME/KAGGLE_KEY)."
@@ -297,45 +351,72 @@ class ProviderManager:
         if kaggle_ep and self.check_health(kaggle_ep, timeout=3.0):
             self.boot_error = None
             return {"ok": True, "already_online": True}
+        if not kaggle_ep:
+            # A previous local install may have no cached endpoint even though the
+            # notebook is still running. Look for it before submitting another run.
+            self.sync_from_kaggle()
+            kaggle_ep = self.load_registry().get("providers", {}).get("kaggle", {})
+            if kaggle_ep and self.check_health(kaggle_ep, timeout=3.0):
+                return {"ok": True, "already_online": True}
 
-        headers, basic = self._kaggle_auth()
         self.booting_provider = "kaggle"
         self.boot_error = None
         previous_started_at = kaggle_ep.get("started_at")
         try:
-            push_res = self.push_kaggle_kernel()
-            if not push_res.get("ok"):
-                self.boot_error = push_res["detail"]
-                return {"ok": False, "detail": self.boot_error}
-            k_user, k_slug = push_res["kernel_ref"].split("/", 1)
+            state = self.kernel_status()
+            remote = state["state"]
+            if remote == "UNKNOWN":
+                return {"ok": False, "detail": state.get("detail", "Kaggle status is unknown; retry when connected."), "uncertain": True}
+            running = remote in {"RUNNING", "QUEUED", "PENDING", "NEW", "WAITING", "CANCEL_REQUESTED"}
+            if not running and remote not in {"NOT_FOUND", "NEW_SCRIPT", "COMPLETE", "COMPLETED", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCELLED"}:
+                return {"ok": False, "detail": f"Kaggle reported {remote}; check the notebook before retrying.", "uncertain": True}
+            if not running:
+                if cancelled and cancelled():
+                    return {"ok": False, "detail": "Start cancelled."}
+                if on_stage:
+                    on_stage("Submitting notebook to Kaggle")
+                push_res = self.push_kaggle_kernel(settings)
+                if not push_res.get("ok"):
+                    return {"ok": False, "detail": push_res["detail"], "uncertain": push_res.get("uncertain", False)}
+            if on_stage:
+                on_stage("Waiting for the Kaggle endpoint")
 
-            deadline = time.time() + timeout_seconds
+            deadline = time.monotonic() + timeout_seconds
             endpoint_datasets = _kaggle_endpoint_datasets()
-            while time.time() < deadline:
-                st_resp = httpx.get(
-                    "https://www.kaggle.com/api/v1/kernels/status",
-                    params={"userName": k_user, "kernelSlug": k_slug},
-                    headers=headers,
-                    auth=basic,
-                    timeout=15.0,
-                )
-                if st_resp.status_code == 200:
-                    k_status = st_resp.json().get("status", "")
-                    if k_status in ("ERROR", "CANCEL_ACKNOWLEDGED"):
-                        self.boot_error = f"Kaggle notebook exited with status: {k_status}"
-                        return {"ok": False, "detail": self.boot_error}
+            run_reported = False
+            queue_reported = False
+            k_status = "UNKNOWN"
+            observed_new_run = running
+            while time.monotonic() < deadline:
+                if cancelled and cancelled():
+                    return {"ok": False, "detail": "Start cancelled; checking whether the remote session stopped.", "uncertain": True}
+                k_status = self.kernel_status()["state"]
+                if k_status in {"QUEUED", "RUNNING", "PENDING"}:
+                    observed_new_run = True
+                if k_status == "QUEUED" and on_stage and not queue_reported:
+                    on_stage("Queued for a Kaggle GPU")
+                    queue_reported = True
+                if k_status == "RUNNING" and on_stage and not run_reported:
+                    on_stage("Kaggle notebook is running; waiting for the endpoint")
+                    run_reported = True
+                if k_status in ("ERROR", "CANCEL_ACKNOWLEDGED", "CANCELLED") and (observed_new_run or k_status != remote):
+                    return {"ok": False, "detail": f"Kaggle notebook exited with status: {k_status}."}
+                if k_status in {"COMPLETE", "COMPLETED"} and observed_new_run:
+                    return {"ok": False, "detail": "Kaggle finished before publishing an endpoint. Check the notebook logs."}
                 sync_res = self.sync_from_kaggle({"kaggle": endpoint_datasets["kaggle"]})
                 if sync_res.get("kaggle", {}).get("ok"):
                     new_ep = self.load_registry().get("providers", {}).get("kaggle", {})
-                    if new_ep.get("started_at") != previous_started_at and self.check_health(new_ep, timeout=3.0):
+                    if (running or new_ep.get("started_at") != previous_started_at) and self.check_health(new_ep, timeout=3.0):
                         return {"ok": True, "already_online": False, "base_url": new_ep.get("base_url")}
-                time.sleep(8)
+                if cancelled and cancelled():
+                    break
+                time.sleep(5)
 
-            self.boot_error = "Timed out waiting for Kaggle server to publish a live endpoint."
-            return {"ok": False, "detail": self.boot_error}
-        except Exception as exc:
-            self.boot_error = str(exc)
-            return {"ok": False, "detail": self.boot_error}
+            if k_status == "QUEUED":
+                return {"ok": False, "detail": "Kaggle is still waiting for a GPU. Check the notebook or cancel the queued session in Kaggle.", "uncertain": True}
+            return {"ok": False, "detail": "Endpoint not ready. Check notebook secrets and Kaggle logs before retrying.", "uncertain": True}
+        except Exception:
+            return {"ok": False, "detail": "Could not start or connect to Kaggle. Check the notebook and network.", "uncertain": True}
         finally:
             self.booting_provider = None
 
@@ -361,80 +442,39 @@ class ProviderManager:
                 url = f"https://www.kaggle.com/api/v1/datasets/download/{slug}/endpoint.json"
                 resp = httpx.get(url, headers=headers, auth=basic, follow_redirects=True, timeout=30.0)
                 if resp.status_code >= 400:
-                    results[name] = {"ok": False, "detail": f"HTTP {resp.status_code}: {resp.text[:200]}"}
+                    results[name] = {"ok": False, "detail": f"Endpoint download returned HTTP {resp.status_code}."}
                     continue
                 endpoint = resp.json()
                 self.register_endpoint(endpoint, provider_name=name)
                 results[name] = {"ok": True, "dataset": slug}
-            except Exception as exc:
-                results[name] = {"ok": False, "detail": str(exc)}
+            except Exception:
+                results[name] = {"ok": False, "detail": "Could not download or validate the endpoint."}
         return results
 
-    def shutdown_provider(self, name: str, timeout: float = 10.0) -> dict[str, Any]:
-        """Attempt remote shutdown via /admin/shutdown and verify provider goes offline."""
+    def shutdown_provider(self, name: str = "kaggle", timeout: float = 20.0) -> dict[str, Any]:
+        """Request shutdown and require Kaggle confirmation before reporting success."""
+        if name != DEFAULT_PROVIDER:
+            raise ProviderError("Only Kaggle is supported.")
         reg = self.load_registry()
         providers = reg.get("providers", {})
-        if name not in providers:
-            raise ProviderError(f"Unknown provider '{name}'.")
-
-        ep = providers[name]
-        if not self.check_health(ep, timeout=3.0):
-            return {"ok": True, "already_offline": True, "detail": "Provider is already offline."}
-
-        base_url = ep["base_url"].rstrip("/")
-        origin = base_url[:-3] if base_url.endswith("/v1") else base_url
-        headers = {"Authorization": f"Bearer {ep.get('api_key', '')}"}
-
-        try:
-            resp = httpx.post(f"{origin}/admin/shutdown", headers=headers, timeout=timeout)
-            if resp.status_code in (200, 202, 204):
-                still_online = self.check_health(ep, timeout=2.0)
-                return {
-                    "ok": not still_online,
-                    "already_offline": False,
-                    "detail": "Shutdown accepted." if not still_online else "Shutdown accepted; still draining.",
-                }
-            return {
-                "ok": False,
-                "already_offline": False,
-                "detail": f"Remote shutdown returned HTTP {resp.status_code}; stop it manually in {name} UI.",
-            }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "already_offline": False,
-                "detail": f"Remote shutdown unavailable ({exc}); stop it manually in {name} UI.",
-            }
-
-    def switch_provider(self, target: str, strict_exclusive: bool = True) -> SwitchResult:
-        """Switch active session provider, enforcing that no other provider stays online."""
-        target = target.lower()
-        reg = self.load_registry()
-        providers = reg.get("providers", {})
-        if target not in providers:
-            available = ", ".join(sorted(providers)) or "none"
-            raise ProviderError(f"Unknown provider '{target}'. Available: {available}")
-
-        shutdown_report: dict[str, dict[str, Any]] = {}
-        for other_name, other_ep in providers.items():
-            if other_name == target:
-                continue
-            if self.check_health(other_ep, timeout=3.0):
-                outcome = self.shutdown_provider(other_name)
-                shutdown_report[other_name] = outcome
-                if strict_exclusive and not outcome["ok"]:
-                    raise ProviderError(
-                        f"Cannot switch to '{target}': '{other_name}' is still ONLINE "
-                        f"({outcome['detail']})."
-                    )
-
-        reg["active"] = target
-        self.save_registry(reg)
-        return SwitchResult(
-            active=target,
-            default=reg.get("default", DEFAULT_PROVIDER),
-            shutdown=shutdown_report,
-        )
+        ep = providers.get(name, {})
+        observed_endpoint = bool(ep and self.check_health(ep, timeout=3.0))
+        if ep.get("base_url"):
+            base_url = ep["base_url"].rstrip("/")
+            origin = base_url[:-3] if base_url.endswith("/v1") else base_url
+            try:
+                httpx.post(f"{origin}/admin/shutdown", headers={"Authorization": f"Bearer {ep.get('api_key', '')}"}, timeout=5.0)
+            except httpx.HTTPError:
+                pass
+        deadline = time.monotonic() + timeout
+        while True:
+            state = self.kernel_status()["state"]
+            if state in {"COMPLETE", "COMPLETED", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCELLED", "NOT_FOUND", "NEW_SCRIPT"} and not (ep and self.check_health(ep, timeout=2.0)):
+                return {"ok": True, "detail": f"Kaggle confirmed the notebook is {state.lower()}.",
+                        "observed_endpoint": observed_endpoint}
+            if time.monotonic() >= deadline or state == "UNKNOWN":
+                return {"ok": False, "detail": "Stop unconfirmed. Check and cancel the notebook in Kaggle."}
+            time.sleep(2)
 
     def resolve_endpoint(
         self, provider: str | None = None, config_path: Path | None = None
@@ -445,6 +485,8 @@ class ProviderManager:
         if not providers:
             raise ProviderError("No providers configured. Register an endpoint first.")
         chosen = (provider or reg.get("active") or reg.get("default") or DEFAULT_PROVIDER).lower()
+        if chosen != DEFAULT_PROVIDER:
+            raise ProviderError("Only Kaggle is supported.")
         if chosen not in providers:
             available = ", ".join(sorted(providers))
             raise ProviderError(f"Unknown provider '{chosen}'. Available: {available}")
@@ -456,15 +498,12 @@ class ProviderManager:
         provider: str | None = None,
         max_tokens: int = 1024,
         temperature: float = 0.7,
-        fallback: bool = False,
         config_path: Path | None = None,
     ) -> tuple[str, str]:
-        """Send a non-streaming chat completion request, optionally failing over."""
+        """Send a non-streaming chat completion request."""
         reg = self.load_registry(config_path=config_path)
         chosen, _ = self.resolve_endpoint(provider=provider, config_path=config_path)
         order = [chosen]
-        if fallback:
-            order.extend(p for p in reg["providers"] if p != chosen)
 
         last_err: Exception | None = None
         for name in order:

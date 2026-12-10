@@ -1,4 +1,4 @@
-"""Tests for ProviderManager and FastAPI provider backend."""
+"""Tests for the Kaggle API, local security, and streaming metrics."""
 
 from __future__ import annotations
 
@@ -10,191 +10,141 @@ from fastapi.testclient import TestClient
 
 from src.manager import ProviderManager
 from src.server import create_app
+from src.store import SessionStore
 
 
-def _make_client(tmp_path: Path, monkeypatch, handlers: dict) -> tuple[TestClient, ProviderManager]:
-    providers_file = tmp_path / "providers.json"
-    mgr = ProviderManager(providers_file)
-
-    def fake_get(url: str, headers=None, timeout=5.0):
-        return handlers["get"](url)
-
-    def fake_post(url: str, headers=None, json=None, timeout=10.0):
-        return handlers["post"](url, json)
-
-    class FakeStream:
-        def __init__(self, url: str, json_body):
-            self.url = url
-            self.json_body = json_body
-            self.status_code = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def iter_lines(self):
-            yield 'data: {"choices":[{"delta":{"content":"Hello"}}]}'
-            yield 'data: {"choices":[{"delta":{"content":" world"}}]}'
-            yield "data: [DONE]"
-
-    monkeypatch.setattr(httpx, "get", fake_get)
-    monkeypatch.setattr(httpx, "post", fake_post)
-    monkeypatch.setattr(httpx, "stream", lambda method, url, json=None, headers=None, timeout=180.0: FakeStream(url, json))
-
-    app = create_app(mgr)
-    return TestClient(app), mgr
+def make_client(tmp_path: Path) -> tuple[TestClient, ProviderManager, SessionStore]:
+    manager = ProviderManager(tmp_path / "providers.json")
+    manager.register_endpoint({"provider": "kaggle", "base_url": "https://test.trycloudflare.com/v1",
+                               "api_key": "test-key", "model": "test-model"})
+    store = SessionStore(tmp_path / "metrics.sqlite3")
+    return TestClient(create_app(manager, store=store), base_url="http://127.0.0.1:8787"), manager, store
 
 
-def _resp(status: int, data: dict | None = None) -> httpx.Response:
-    return httpx.Response(status_code=status, json=data or {})
+class FakeStream:
+    def __init__(self, status_code: int = 200, lines: list[str] | None = None):
+        self.status_code = status_code
+        self.lines = lines or []
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.closed = True
+
+    def iter_lines(self):
+        yield from self.lines
 
 
-def test_register_preserves_kaggle_default_and_status(tmp_path: Path, monkeypatch) -> None:
-    online = {"kaggle": False, "colab": True}
-    client, _ = _make_client(
-        tmp_path,
-        monkeypatch,
-        {
-            "get": lambda u: _resp(200 if ("kaggle" in u and online["kaggle"]) or ("colab" in u and online["colab"]) else 503),
-            "post": lambda u, j: _resp(404),
-        },
-    )
-
-    r1 = client.post("/providers/kaggle/register", json={"base_url": "https://kaggle.test/v1", "api_key": "k1"})
-    assert r1.status_code == 200
-    assert r1.json()["default"] == "kaggle"
-
-    r2 = client.post("/providers/colab/register", json={"base_url": "https://colab.test/v1", "api_key": "c1"})
-    assert r2.status_code == 200
-    assert r2.json()["default"] == "kaggle"
-    assert r2.json()["active"] == "kaggle"
-
-    st = client.get("/status").json()
-    assert st["default"] == "kaggle"
-    assert st["active"] == "kaggle"
-    assert st["providers"]["kaggle"]["online"] is False
-    assert st["providers"]["colab"]["online"] is True
+def test_local_origin_and_host_are_enforced(tmp_path: Path) -> None:
+    client, _, _ = make_client(tmp_path)
+    assert client.get("/").status_code == 200
+    assert client.post("/api/quota/refresh", headers={"Origin": "https://attacker.example"}).status_code == 403
+    assert client.get("/api/session", headers={"Host": "attacker.example"}).status_code == 403
+    assert client.get("/api/session", headers={"Origin": "http://127.0.0.1:8787"}).status_code == 200
+    assert client.get("/static/app.js").status_code == 200
 
 
-def test_exclusive_switch_blocks_when_other_stays_online(tmp_path: Path, monkeypatch) -> None:
-    client, _ = _make_client(
-        tmp_path,
-        monkeypatch,
-        {
-            "get": lambda u: _resp(200),
-            "post": lambda u, j: _resp(404),  # /admin/shutdown unsupported
-        },
-    )
-    client.post("/providers/kaggle/register", json={"base_url": "https://kaggle.test/v1", "api_key": "k1"})
-    client.post("/providers/colab/register", json={"base_url": "https://colab.test/v1", "api_key": "c1"})
-
-    blocked = client.post("/switch", json={"provider": "colab", "strict": True})
-    assert blocked.status_code == 409
-    assert "still ONLINE" in blocked.json()["detail"]
-
-
-def test_exclusive_switch_shuts_down_active_provider_first(tmp_path: Path, monkeypatch) -> None:
-    online = {"kaggle": True, "colab": True}
-
-    def handle_get(url: str) -> httpx.Response:
-        if "kaggle" in url:
-            return _resp(200 if online["kaggle"] else 503)
-        return _resp(200 if online["colab"] else 503)
-
-    def handle_post(url: str, body) -> httpx.Response:
-        if url.endswith("/admin/shutdown") and "kaggle" in url:
-            online["kaggle"] = False
-            return _resp(200, {"stopped": True})
-        return _resp(200, {"choices": [{"message": {"content": "ok-from-colab"}}]})
-
-    client, _ = _make_client(tmp_path, monkeypatch, {"get": handle_get, "post": handle_post})
-    client.post("/providers/kaggle/register", json={"base_url": "https://kaggle.test/v1", "api_key": "k1"})
-    client.post("/providers/colab/register", json={"base_url": "https://colab.test/v1", "api_key": "c1"})
-
-    sw = client.post("/switch", json={"provider": "colab", "strict": True})
-    assert sw.status_code == 200
-    data = sw.json()
-    assert data["active"] == "colab"
-    assert data["default"] == "kaggle"
-    assert data["shutdown"]["kaggle"]["ok"] is True
-    assert online["kaggle"] is False
-
-    chat_resp = client.post("/chat", json={"messages": [{"role": "user", "content": "hi"}]})
-    assert chat_resp.status_code == 200
-    assert chat_resp.json() == {"provider": "colab", "content": "ok-from-colab"}
+def test_stream_metrics_and_usage_are_recorded(tmp_path: Path, monkeypatch) -> None:
+    client, _, store = make_client(tmp_path)
+    stream = FakeStream(lines=[
+        'data: {"choices":[{"delta":{"content":"Hello"}}]}',
+        'data: {"choices":[],"usage":{"completion_tokens":12}}',
+        "data: [DONE]",
+    ])
+    captured = {}
+    def fake_stream(method, url, **kwargs):
+        captured.update(kwargs["json"])
+        return stream
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    response = client.post("/chat", json={"messages": [{"role": "user", "content": "private prompt"}], "stream": True})
+    assert response.status_code == 200
+    assert "Hello" in response.text and "[DONE]" in response.text
+    assert captured["stream_options"]["include_usage"] is True
+    assert stream.closed
+    dashboard = store.dashboard()
+    assert dashboard["summary"]["successes"] == 1
+    assert dashboard["recent_requests"][0]["output_tokens"] == 12
+    assert dashboard["recent_requests"][0]["first_token_seconds"] is not None
+    assert "private prompt" not in json.dumps(dashboard)
 
 
-def test_chat_streaming_and_sync_without_creds(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("KAGGLE_USERNAME", raising=False)
-    monkeypatch.delenv("KAGGLE_KEY", raising=False)
-    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "empty_home")
-
-    client, _ = _make_client(
-        tmp_path,
-        monkeypatch,
-        {
-            "get": lambda u: _resp(200),
-            "post": lambda u, j: _resp(200, {"choices": [{"message": {"content": "hi"}}]}),
-        },
-    )
-    client.post("/providers/kaggle/register", json={"base_url": "https://kaggle.test/v1", "api_key": "k1"})
-
-    sync = client.post("/sync")
-    assert sync.status_code == 200
-    assert sync.json()["error"]["ok"] is False
-
-    stream_resp = client.post(
-        "/chat",
-        json={"messages": [{"role": "user", "content": "stream"}], "stream": True},
-    )
-    assert stream_resp.status_code == 200
-    assert "Hello" in stream_resp.text
-    assert "[DONE]" in stream_resp.text
+def test_upstream_error_is_reported_before_stream_headers(tmp_path: Path, monkeypatch) -> None:
+    client, _, store = make_client(tmp_path)
+    stream = FakeStream(status_code=503)
+    monkeypatch.setattr(httpx, "stream", lambda *args, **kwargs: stream)
+    response = client.post("/chat", json={"messages": [{"role": "user", "content": "hi"}], "stream": True})
+    assert response.status_code == 502
+    assert stream.closed
+    assert store.dashboard()["summary"]["failures"] == 1
 
 
-def test_web_ui_routes_served(tmp_path: Path, monkeypatch) -> None:
-    client, _ = _make_client(
-        tmp_path,
-        monkeypatch,
-        {"get": lambda u: _resp(503), "post": lambda u, j: _resp(503)},
-    )
-    root = client.get("/")
-    assert root.status_code == 200
-    assert "Private Qwen3-14B" in root.text
-    assert "katex" in root.text.lower()
-
-    js = client.get("/static/app.js")
-    assert js.status_code == 200
-    assert "renderMathInElement" in js.text
-
-    css = client.get("/static/styles.css")
-    assert css.status_code == 200
-    assert ".callout-box" in css.text
+def test_interrupted_stream_is_reported_without_losing_partial_output(tmp_path: Path, monkeypatch) -> None:
+    client, _, store = make_client(tmp_path)
+    stream = FakeStream(lines=['data: {"choices":[{"delta":{"content":"partial"}}]}'])
+    monkeypatch.setattr(httpx, "stream", lambda *args, **kwargs: stream)
+    response = client.post("/chat", json={"messages": [{"role": "user", "content": "hi"}], "stream": True})
+    assert "partial" in response.text and "Stream ended before completion" in response.text
+    assert store.dashboard()["summary"]["failures"] == 1
 
 
-def test_heartbeat_and_boot_validation(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("KAGGLE_USERNAME", raising=False)
-    monkeypatch.delenv("KAGGLE_KEY", raising=False)
-    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "empty_home")
-
-    client, _ = _make_client(
-        tmp_path,
-        monkeypatch,
-        {"get": lambda u: _resp(503), "post": lambda u, j: _resp(503)},
-    )
-    hb = client.post("/heartbeat")
-    assert hb.status_code == 200
-    assert hb.json()["ok"] is True
-
-    boot_colab = client.post("/boot/colab")
-    assert boot_colab.status_code == 400
-
-    boot_kaggle = client.post("/boot/kaggle")
-    assert boot_kaggle.status_code == 400
-    assert "credentials" in boot_kaggle.json()["detail"].lower()
+def test_settings_validation_and_kaggle_only_ui(tmp_path: Path) -> None:
+    client, _, _ = make_client(tmp_path)
+    settings = {"weekly_budget_hours": 10, "warning_percent": 80, "block_at_budget": True,
+                "stop_at_budget": False, "idle_seconds": 600, "max_session_seconds": 3600}
+    assert client.post("/api/settings", json=settings).status_code == 200
+    assert client.get("/api/session").json()["settings"]["weekly_budget_hours"] == 10
+    assert client.post("/api/settings", json={**settings, "max_session_seconds": 0}).status_code == 422
+    assert "colab" not in client.get("/").text.lower()
+    assert client.post("/switch", json={"provider": "colab"}).status_code == 404
 
 
+def test_legacy_registry_keeps_kaggle_and_does_not_select_retired_provider(tmp_path: Path) -> None:
+    path = tmp_path / "providers.json"
+    data = {"default": "kaggle", "active": "colab", "providers": {
+        "kaggle": {"base_url": "https://example.test/v1", "api_key": "key", "model": "model"},
+        "colab": {"base_url": "https://old.test/v1"},
+    }}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    manager = ProviderManager(path)
+    assert manager.resolve_endpoint()[0] == "kaggle"
+    assert json.loads(path.read_text(encoding="utf-8")) == data
+
+
+def test_shutdown_requires_kaggle_confirmation(tmp_path: Path, monkeypatch) -> None:
+    _, manager, _ = make_client(tmp_path)
+    monkeypatch.setattr(manager, "check_health", lambda *args, **kwargs: False)
+    monkeypatch.setattr(manager, "kernel_status", lambda: {"state": "UNKNOWN"})
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(202))
+    result = manager.shutdown_provider(timeout=0)
+    assert result["ok"] is False
+    assert "unconfirmed" in result["detail"].lower()
+    monkeypatch.setattr(manager, "kernel_status", lambda: {"state": "COMPLETE"})
+    assert manager.shutdown_provider(timeout=0)["ok"] is True
+
+
+def test_pushed_notebook_contains_limits_but_no_local_credentials(tmp_path: Path, monkeypatch) -> None:
+    manager = ProviderManager(tmp_path / "providers.json")
+    monkeypatch.setenv("KAGGLE_USERNAME", "alice")
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "private-local-token")
+    captured = {}
+    def post(_url, **kwargs):
+        captured.update(kwargs["json"])
+        return httpx.Response(200, json={})
+    monkeypatch.setattr(httpx, "post", post)
+    assert manager.push_kaggle_kernel({"idle_seconds": 120, "max_session_seconds": 900})["ok"]
+    notebook = json.loads(captured["text"])
+    injected = "".join(notebook["cells"][0]["source"])
+    assert "'CLOUD_IDLE_TIMEOUT_SECONDS': '120'" in injected
+    assert "'CLOUD_MAX_SESSION_SECONDS': '900'" in injected
+    assert "private-local-token" not in captured["text"]
+    compile(injected, "runtime settings", "exec")
+
+
+def test_kaggle_application_error_is_not_treated_as_success(tmp_path: Path, monkeypatch) -> None:
+    manager = ProviderManager(tmp_path / "providers.json")
+    monkeypatch.setenv("KAGGLE_USERNAME", "alice")
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "private-local-token")
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json={"error": "bad input"}))
+    assert manager.push_kaggle_kernel()["ok"] is False

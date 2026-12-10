@@ -26,18 +26,19 @@
       <div class="sidebar-section-label">Conversations</div>
       <nav id="chat-list" class="chat-list" aria-label="Conversations"></nav>
 
-      <!-- Provider Dashboard Panel -->
+      <!-- Kaggle session -->
       <div class="provider-panel">
         <div class="provider-panel-head">
-          <span>GPU Provider</span>
+          <span>Kaggle GPU session</span>
           <div class="provider-actions">
-            <button id="refresh-status-btn" class="mini-btn" title="Refresh provider status">↻</button>
-            <button id="register-modal-btn" class="mini-btn" title="Register / update endpoint">⚙</button>
+            <button id="refresh-status-btn" class="mini-btn" title="Refresh status and quota">↻</button>
+            <button id="settings-open-btn" class="mini-btn" title="Session settings">⚙</button>
           </div>
         </div>
-
         <div id="provider-cards" class="provider-cards"></div>
         <div id="provider-alert" class="provider-alert hidden"></div>
+        <div id="quota-summary" class="quota-summary">Checking quota…</div>
+        <button id="dashboard-open-btn" class="dashboard-open-btn" type="button">View performance dashboard</button>
       </div>
     </aside>
 
@@ -82,43 +83,35 @@
     </main>
   </div>
 
-  <!-- Register Endpoint Modal -->
-  <div id="register-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="modal">
       <div class="modal-header">
-        <h3>Register / Update Provider Endpoint</h3>
-        <button id="modal-close-btn" class="icon-btn" aria-label="Close">✕</button>
+        <h3 id="settings-title">Session settings</h3>
+        <button id="settings-close-btn" class="icon-btn" aria-label="Close">✕</button>
       </div>
-      <form id="register-form" class="modal-body">
-        <label>
-          Provider
-          <select id="reg-provider">
-            <option value="kaggle">kaggle (default)</option>
-            <option value="colab">colab</option>
-          </select>
-        </label>
-        <label>
-          Paste endpoint.json (optional — auto-fills fields below)
-          <textarea id="reg-json" rows="4" placeholder='{"base_url": "https://.../v1", "api_key": "sk-...", "model": "qwen3-14b-abliterated"}'></textarea>
-        </label>
-        <label>
-          Base URL
-          <input id="reg-url" type="url" required placeholder="https://example.trycloudflare.com/v1" />
-        </label>
-        <label>
-          API Key
-          <input id="reg-key" type="text" required placeholder="sk-..." />
-        </label>
-        <label>
-          Model Alias
-          <input id="reg-model" type="text" value="qwen3-14b-abliterated" required />
-        </label>
+      <form id="settings-form" class="modal-body">
+        <label>Local seven-day budget (hours)<input id="budget-hours" type="number" min="0.1" max="168" step="0.1" required /></label>
+        <label>Warn at percentage<input id="warning-percent" type="number" min="1" max="100" required /></label>
+        <label>Idle timeout (minutes; 0 disables)<input id="idle-minutes" type="number" min="0" max="1440" step="1" required /></label>
+        <label>Maximum session (minutes)<input id="max-minutes" type="number" min="1" max="720" step="1" required /></label>
+        <label class="check-row"><input id="block-budget" type="checkbox" /> Block new starts at the local budget</label>
+        <label class="check-row"><input id="stop-budget" type="checkbox" /> Stop at the local budget after the active request</label>
+        <p class="settings-hint">Runtime limits apply to the next session. The local budget is an estimate, separate from Kaggle quota.</p>
         <div class="modal-footer">
-          <button type="button" id="sync-kaggle-btn" class="ghost-btn">Sync from Kaggle Datasets</button>
-          <button type="submit" class="primary-btn">Save Endpoint</button>
+          <button type="submit" class="primary-btn">Save settings</button>
         </div>
-        <div id="reg-feedback" class="reg-feedback"></div>
+        <div id="settings-feedback" class="reg-feedback" role="status"></div>
       </form>
+    </div>
+  </div>
+
+  <div id="dashboard-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dashboard-title">
+    <div class="modal dashboard-modal">
+      <div class="modal-header">
+        <h3 id="dashboard-title">Performance dashboard</h3>
+        <button id="dashboard-close-btn" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div id="dashboard-content" class="modal-body"></div>
     </div>
   </div>
 

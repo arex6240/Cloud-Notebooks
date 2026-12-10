@@ -6,4 +6,8 @@ __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
 *.egg-info/
+build/
+dist/
 kaggle/kernel-metadata.json
+# A previous local Colab checkout may be retained without being part of this project.
+colab-mcp/

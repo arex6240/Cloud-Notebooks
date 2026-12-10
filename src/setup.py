@@ -25,7 +25,7 @@ from src.manager import (
 )
 
 DEFAULT_ENV_PATH = ROOT_DIR / ".env"
-DEFAULT_METADATA_PATH = KAGGLE_NOTEBOOK_DIR / "kernel-metadata.json"
+DEFAULT_METADATA_PATH = ROOT_DIR / ".local" / "kernel-metadata.json"
 DEFAULT_TEMPLATE_PATH = KAGGLE_NOTEBOOK_DIR / "kernel-metadata.template.json"
 
 PLACEHOLDER_VALUES = {
@@ -38,7 +38,6 @@ DEFAULTS = {
     "KAGGLE_KERNEL_SLUG": "qwen3-14b-abliterated-server",
     "KAGGLE_MODEL_SLUG": "qwen3-14b-abliterated-gguf",
     "KAGGLE_ENDPOINT_DATASET": "cloud-llm-endpoint",
-    "KAGGLE_COLAB_ENDPOINT_DATASET": "cloud-llm-endpoint-colab",
     "HOST": "127.0.0.1",
     "PORT": "8787",
 }
@@ -50,7 +49,6 @@ ORDERED_ENV_KEYS = (
     "KAGGLE_KERNEL_SLUG",
     "KAGGLE_MODEL_SLUG",
     "KAGGLE_ENDPOINT_DATASET",
-    "KAGGLE_COLAB_ENDPOINT_DATASET",
     "HOST",
     "PORT",
 )
@@ -88,7 +86,6 @@ def write_env_file(path: Path, values: dict[str, str]) -> None:
         "KAGGLE_KERNEL_SLUG",
         "KAGGLE_MODEL_SLUG",
         "KAGGLE_ENDPOINT_DATASET",
-        "KAGGLE_COLAB_ENDPOINT_DATASET",
     ):
         if merged.get(key):
             lines.append(f"{key}={merged[key]}")
@@ -313,7 +310,6 @@ def run_setup(
     kernel_slug: str | None = None,
     model_slug: str | None = None,
     endpoint_dataset: str | None = None,
-    colab_dataset: str | None = None,
     non_interactive: bool = False,
     offline: bool = False,
     push: bool = False,
@@ -352,11 +348,6 @@ def run_setup(
         or _clean(existing_env.get("KAGGLE_ENDPOINT_DATASET"))
         or DEFAULTS["KAGGLE_ENDPOINT_DATASET"]
     )
-    resolved_colab_ds = (
-        _clean(colab_dataset)
-        or _clean(existing_env.get("KAGGLE_COLAB_ENDPOINT_DATASET"))
-        or DEFAULTS["KAGGLE_COLAB_ENDPOINT_DATASET"]
-    )
 
     if not non_interactive:
         print("=== Cloud-Notebooks Setup ===")
@@ -391,7 +382,6 @@ def run_setup(
         "KAGGLE_KERNEL_SLUG": resolved_kernel,
         "KAGGLE_MODEL_SLUG": resolved_model,
         "KAGGLE_ENDPOINT_DATASET": resolved_endpoint_ds,
-        "KAGGLE_COLAB_ENDPOINT_DATASET": resolved_colab_ds,
         "HOST": _clean(existing_env.get("HOST")) or DEFAULTS["HOST"],
         "PORT": _clean(existing_env.get("PORT")) or DEFAULTS["PORT"],
     }
@@ -445,16 +435,13 @@ def run_setup(
             print(f"Kaggle endpoint is ONLINE: {res['base_url']}")
 
     print("\nNext steps:")
-    if not remote or not remote.get("kernel_exists"):
-        print(
-            f"1. Ensure KAGGLE_USERNAME and KAGGLE_KEY are saved and enabled under "
-            f"Add-ons -> Secrets on https://www.kaggle.com/code/{resolved_user}/{resolved_kernel}"
-        )
-        print("2. Start the local Web UI & API: uv run cloud-llm-server")
-        print("3. Or run CLI chat: uv run cloud-llm-chat")
-    else:
-        print("1. Start the local Web UI & API: uv run cloud-llm-server")
-        print("2. Or run CLI chat: uv run cloud-llm-chat")
+    print(
+        f"1. On https://www.kaggle.com/code/{resolved_user}/{resolved_kernel}, enable "
+        "KAGGLE_USERNAME and KAGGLE_API_TOKEN (or KAGGLE_KEY) in Add-ons -> Secrets. "
+        "If the notebook does not exist yet, start once to create it, then enable the secrets and retry."
+    )
+    print("2. Open the local app with Start-Cloud-Notebooks.cmd, then click Start.")
+    print("3. Or run CLI chat: cloud-llm-chat")
 
     return 0
 
@@ -467,7 +454,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kernel-slug", help="Kaggle server kernel slug")
     parser.add_argument("--model-slug", help="Kaggle model slug")
     parser.add_argument("--endpoint-dataset", help="Kaggle endpoint dataset slug")
-    parser.add_argument("--colab-dataset", help="Kaggle dataset slug for Colab endpoint")
     parser.add_argument("--env-path", type=Path, default=DEFAULT_ENV_PATH, help="Path to .env file")
     parser.add_argument("--providers-path", type=Path, default=DEFAULT_PROVIDERS_PATH, help="Path to providers.json")
     parser.add_argument("--metadata-path", type=Path, default=DEFAULT_METADATA_PATH, help="Path to kernel-metadata.json")
@@ -498,7 +484,6 @@ def main(argv: list[str] | None = None) -> int:
         kernel_slug=args.kernel_slug,
         model_slug=args.model_slug,
         endpoint_dataset=args.endpoint_dataset,
-        colab_dataset=args.colab_dataset,
         non_interactive=args.non_interactive,
         offline=args.offline,
         push=args.push,

@@ -4,7 +4,7 @@
   const state = {
     chats: [],
     currentChatId: null,
-    status: { default: "kaggle", active: "kaggle", providers: {} },
+    status: { state: "stopped" },
     abortController: null,
   };
 
@@ -25,17 +25,16 @@
     providerCards: document.getElementById("provider-cards"),
     providerAlert: document.getElementById("provider-alert"),
     refreshStatusBtn: document.getElementById("refresh-status-btn"),
-    registerModalBtn: document.getElementById("register-modal-btn"),
-    registerModal: document.getElementById("register-modal"),
-    modalCloseBtn: document.getElementById("modal-close-btn"),
-    registerForm: document.getElementById("register-form"),
-    regProvider: document.getElementById("reg-provider"),
-    regJson: document.getElementById("reg-json"),
-    regUrl: document.getElementById("reg-url"),
-    regKey: document.getElementById("reg-key"),
-    regModel: document.getElementById("reg-model"),
-    syncKaggleBtn: document.getElementById("sync-kaggle-btn"),
-    regFeedback: document.getElementById("reg-feedback"),
+    quotaSummary: document.getElementById("quota-summary"),
+    settingsOpen: document.getElementById("settings-open-btn"),
+    settingsModal: document.getElementById("settings-modal"),
+    settingsClose: document.getElementById("settings-close-btn"),
+    settingsForm: document.getElementById("settings-form"),
+    settingsFeedback: document.getElementById("settings-feedback"),
+    dashboardOpen: document.getElementById("dashboard-open-btn"),
+    dashboardClose: document.getElementById("dashboard-close-btn"),
+    dashboardModal: document.getElementById("dashboard-modal"),
+    dashboardContent: document.getElementById("dashboard-content"),
   };
 
   if (window.marked) {
@@ -284,12 +283,12 @@
       empty.className = "empty-state";
       empty.innerHTML = `
         <h1>Private Qwen3-14B</h1>
-        <p>Running via <strong>${escapeHtml(state.status.active || "kaggle")}</strong>. Switch providers in the sidebar at any time.</p>
+          <p>Start your <strong>Kaggle GPU session</strong> in the sidebar when you're ready.</p>
         <div class="starter-grid">
           <button type="button" class="starter-btn" data-prompt="Solve $x^2 - 5x + 6 = 0$ step by step and put the final answer in a LaTeX \\boxed{} block.">Solve a quadratic with LaTeX \\boxed{}</button>
           <button type="button" class="starter-btn" data-prompt="Explain Euler's identity $e^{i\\pi} + 1 = 0$ using a Markdown table and a > [!NOTE] callout box.">Markdown table + [!NOTE] callout + math</button>
           <button type="button" class="starter-btn" data-prompt="Write a clean Python async rate limiter with token bucket and explain its time complexity.">Python code block + complexity</button>
-          <button type="button" class="starter-btn" data-prompt="Compare Kaggle T4x2 vs Colab T4 inference tradeoffs in a structured Markdown summary.">Compare Kaggle vs Colab GPUs</button>
+          <button type="button" class="starter-btn" data-prompt="Explain how GPU memory affects running a language model.">Understand GPU memory</button>
         </div>
       `;
       empty.querySelectorAll(".starter-btn").forEach((btn) => {
@@ -355,137 +354,158 @@
     return body;
   }
 
-  // Provider Status & Switching
+  // Kaggle session and quota
   async function fetchStatus() {
     try {
-      const resp = await fetch("/status");
+      const resp = await fetch("/api/session");
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       state.status = await resp.json();
       renderProviderPanel();
+      if (!els.dashboardModal.classList.contains("hidden")) await renderDashboard();
     } catch (err) {
-      showProviderAlert(`Failed to fetch status: ${err.message}`);
+      showProviderAlert(`Cannot reach the local app: ${err.message}`);
     }
   }
 
   function showProviderAlert(msg) {
-    if (!msg) {
-      els.providerAlert.classList.add("hidden");
-      els.providerAlert.textContent = "";
-      return;
-    }
-    els.providerAlert.textContent = msg;
-    els.providerAlert.classList.remove("hidden");
+    els.providerAlert.textContent = msg || "";
+    els.providerAlert.classList.toggle("hidden", !msg);
   }
 
   function renderProviderPanel() {
-    const active = state.status.active || "kaggle";
-    const def = state.status.default || "kaggle";
-    const booting = state.status.booting || null;
-    const providers = state.status.providers || {};
-    const activeInfo = providers[active];
-    const activeOnline = Boolean(activeInfo && activeInfo.online);
-
-    if (booting === active) {
-      els.activePill.textContent = `${active} · BOOTING...`;
-      els.activePill.className = "provider-pill offline";
+    const status = state.status;
+    const ready = status.state === "ready";
+    els.activePill.textContent = `kaggle · ${(status.state || "stopped").replaceAll("_", " ").toUpperCase()}`;
+    els.activePill.className = `provider-pill ${ready ? "online" : "offline"}`;
+    els.providerCards.replaceChildren();
+    const card = document.createElement("div");
+    card.className = `provider-card ${ready ? "active" : ""}`;
+    const info = document.createElement("div");
+    info.className = "provider-info";
+    const label = document.createElement("strong");
+    label.textContent = ready ? "Ready" : (status.state || "stopped").replaceAll("_", " ");
+    const detail = document.createElement("span");
+    detail.className = "provider-sub";
+    detail.textContent = status.detail || "Ready to start.";
+    info.append(label, detail);
+    if (status.session?.started_at) {
+      const elapsed = Math.max(0, (Date.now() - Date.parse(status.session.started_at)) / 60000);
+      if (Number.isFinite(elapsed)) {
+        const elapsedLabel = document.createElement("span");
+        elapsedLabel.className = "provider-sub";
+        elapsedLabel.textContent = `Session elapsed: ${elapsed.toFixed(0)} min (estimate)`;
+        info.appendChild(elapsedLabel);
+      }
+    }
+    const buttons = document.createElement("div");
+    buttons.className = "provider-btns";
+    const button = document.createElement("button");
+    button.type = "button";
+    const shouldStop = ready || status.state === "starting" || status.stop_requested;
+    button.className = shouldStop ? "stop-provider-btn" : "switch-btn";
+    button.textContent = shouldStop ? "Stop" : (status.state === "needs_attention" || status.state === "recovering" ? "Retry" : "Start");
+    button.disabled = status.state === "stopping";
+    button.addEventListener("click", () => shouldStop ? sessionAction("stop") : sessionAction("start"));
+    buttons.appendChild(button);
+    if (status.session && !shouldStop && status.state !== "stopping") {
+      const stop = document.createElement("button");
+      stop.type = "button";
+      stop.className = "stop-provider-btn";
+      stop.textContent = "Stop";
+      stop.addEventListener("click", () => sessionAction("stop"));
+      buttons.appendChild(stop);
+    }
+    card.append(info, buttons);
+    els.providerCards.appendChild(card);
+    if (status.notebook_url && (status.state === "needs_attention" || status.stop_requested)) {
+      const link = document.createElement("a");
+      link.href = status.notebook_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.className = "notebook-link";
+      link.textContent = "Open notebook in Kaggle ↗";
+      els.providerCards.appendChild(link);
+    }
+    if (status.stop_requested && status.state === "needs_attention") {
+      const confirmed = document.createElement("button");
+      confirmed.type = "button";
+      confirmed.className = "mini-btn";
+      confirmed.textContent = "I verified it stopped";
+      confirmed.addEventListener("click", async () => {
+        if (!window.confirm("Have you checked Kaggle and confirmed that the notebook is stopped?")) return;
+        const response = await fetch("/api/session/confirm-stopped", { method: "POST" });
+        if (!response.ok) showProviderAlert("Could not record the confirmation.");
+        await fetchStatus();
+      });
+      els.providerCards.appendChild(confirmed);
+    }
+    let warning = "";
+    if (!status.credentials_configured) warning = "Run the first-time setup in the launcher to configure Kaggle.";
+    else if (status.budget_warning) warning = "The local seven-day usage estimate is close to or above your budget.";
+    else if (status.quota?.available && !status.quota.stale && status.quota.remaining_hours != null && status.quota.remaining_hours < 1) {
+      warning = "Kaggle reports less than one hour of unreserved GPU quota in its latest snapshot.";
+    }
+    if (status.state === "needs_attention") warning = status.detail || warning;
+    showProviderAlert(warning);
+    const quota = status.quota || {};
+    const local = Number(status.app_hours_7d || 0).toFixed(2);
+    if (quota.available) {
+      const reserved = quota.reserved_hours == null ? "unknown" : `${quota.reserved_hours.toFixed(2)} h`;
+      const reset = quota.reset_at ? new Date(quota.reset_at).toLocaleString() : "unknown";
+      const remaining = quota.remaining_hours == null ? "unknown" : `${quota.remaining_hours.toFixed(2)} h`;
+      const checked = quota.checked_at ? new Date(quota.checked_at).toLocaleString() : "unknown";
+      els.quotaSummary.textContent = `Kaggle: ${quota.used_hours.toFixed(2)} / ${quota.total_hours.toFixed(2)} h used · reserved ${reserved} · available estimate ${remaining}. Reset: ${reset}. Checked: ${checked}.${quota.stale ? " Snapshot may be stale." : ""} Local estimate (7 days): ${local} h.`;
     } else {
-      els.activePill.textContent = `${active} · ${activeOnline ? "ONLINE" : "OFFLINE"}`;
-      els.activePill.className = `provider-pill ${activeOnline ? "online" : "offline"}`;
+      els.quotaSummary.textContent = `Kaggle quota unavailable. ${quota.error || ""} Local estimate (7 days): ${local} h.`;
     }
-
-    if (state.status.boot_error) {
-      showProviderAlert(`Auto-boot error: ${state.status.boot_error}`);
-    }
-
-    els.providerCards.innerHTML = "";
-    const names = Array.from(new Set(["kaggle", "colab", ...Object.keys(providers)]));
-
-    names.forEach((name) => {
-      const info = providers[name];
-      const online = Boolean(info && info.online);
-      const isActive = name === active;
-
-      const card = document.createElement("div");
-      card.className = `provider-card ${isActive ? "active" : ""}`;
-
-      const left = document.createElement("div");
-      left.className = "provider-info";
-      left.innerHTML = `
-        <div class="provider-name-row">
-          <span class="status-dot ${online ? "online" : ""}"></span>
-          <span>${escapeHtml(name)}</span>
-          ${name === def ? '<span class="provider-tag">default</span>' : ""}
-        </div>
-        <div class="provider-sub">${booting === name ? "BOOTING..." : (info ? (online ? "ONLINE" : "OFFLINE") : "Not registered")}</div>
-      `;
-
-      const btns = document.createElement("div");
-      btns.className = "provider-btns";
-
-      if (name === "kaggle" && !online && state.status.kaggle_creds && booting !== "kaggle") {
-        const bootBtn = document.createElement("button");
-        bootBtn.type = "button";
-        bootBtn.className = "switch-btn";
-        bootBtn.textContent = "Boot";
-        bootBtn.addEventListener("click", () => bootKaggle());
-        btns.appendChild(bootBtn);
-      }
-
-      const swBtn = document.createElement("button");
-      swBtn.type = "button";
-      swBtn.className = "switch-btn";
-      swBtn.textContent = isActive ? "Active" : "Use";
-      swBtn.disabled = isActive || !info;
-      swBtn.addEventListener("click", () => switchProvider(name));
-      btns.appendChild(swBtn);
-
-      if (online) {
-        const stopBtn = document.createElement("button");
-        stopBtn.type = "button";
-        stopBtn.className = "stop-provider-btn";
-        stopBtn.textContent = "Off";
-        stopBtn.title = `Shut down ${name}`;
-        stopBtn.addEventListener("click", () => shutdownProvider(name));
-        btns.appendChild(stopBtn);
-      }
-
-      card.appendChild(left);
-      card.appendChild(btns);
-      els.providerCards.appendChild(card);
-    });
   }
 
-  async function switchProvider(target) {
-    showProviderAlert("");
+  async function sessionAction(action, overrideBudget = false) {
     try {
-      const resp = await fetch("/switch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: target, strict: true }),
+      const resp = await fetch(`/api/session/${action}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: action === "start" ? JSON.stringify({ override_budget: overrideBudget }) : undefined,
       });
-      const data = await resp.json();
+      const result = await resp.json();
       if (!resp.ok) {
-        showProviderAlert(data.detail || `Switch failed (HTTP ${resp.status})`);
+        if (action === "start" && !overrideBudget && String(result.detail).includes("budget is exhausted") &&
+            window.confirm(`${result.detail}\n\nStart anyway?`)) return sessionAction("start", true);
+        showProviderAlert(result.detail || `Request failed (HTTP ${resp.status})`);
         return;
       }
       await fetchStatus();
-    } catch (err) {
-      showProviderAlert(err.message);
-    }
+    } catch (err) { showProviderAlert(err.message); }
   }
 
-  async function shutdownProvider(name) {
-    showProviderAlert("");
+  async function renderDashboard() {
     try {
-      const resp = await fetch(`/shutdown/${encodeURIComponent(name)}`, { method: "POST" });
-      const data = await resp.json();
-      if (!data.ok) {
-        showProviderAlert(data.detail || `Could not shut down ${name}`);
-      }
-      await fetchStatus();
-    } catch (err) {
-      showProviderAlert(err.message);
-    }
+      const response = await fetch("/api/dashboard");
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      const s = data.summary;
+      const fmt = (n, suffix = "") => n == null ? "—" : `${Number(n).toFixed(2)}${suffix}`;
+      const startTime = Date.parse(state.status.session?.started_at || "");
+      const elapsed = Number.isFinite(startTime) ? Math.max(0, (Date.now() - startTime) / 60000) : null;
+      const recent = data.recent_requests.map((r) => {
+        const throughput = r.output_tokens != null && r.first_token_seconds != null && r.duration_seconds > r.first_token_seconds
+          ? `${fmt(r.output_tokens / (r.duration_seconds - r.first_token_seconds), " tok/s")}` : "—";
+        return `<tr><td>${escapeHtml(new Date(r.started_at).toLocaleString())}</td><td>${escapeHtml(r.outcome)}</td><td>${fmt(r.duration_seconds, " s")}</td><td>${fmt(r.first_token_seconds, " s")}</td><td>${throughput}</td></tr>`;
+      }).join("");
+      const sessions = data.recent_sessions.map((s) => `<li>${escapeHtml(new Date(s.started_at).toLocaleString())} · ${escapeHtml(s.status)}${s.boot_seconds == null ? "" : ` · startup ${fmt(s.boot_seconds, " s")}`}</li>`).join("");
+      els.dashboardContent.innerHTML = `
+        <div class="metric-grid">
+          <div><strong>${s.requests}</strong><span>Requests</span></div>
+          <div><strong>${s.successes} / ${s.failures}</strong><span>Success / other</span></div>
+          <div><strong>${fmt(s.avg_first_token_seconds, " s")}</strong><span>Avg. first content</span></div>
+          <div><strong>${fmt(s.avg_duration_seconds, " s")}</strong><span>Avg. response time</span></div>
+          <div><strong>${fmt(data.app_hours_7d, " h")}</strong><span>Local estimate · 7 days</span></div>
+          <div><strong>${fmt(elapsed, " min")}</strong><span>Session elapsed · estimate</span></div>
+        </div>
+        <h4>Recent requests</h4>
+        <div class="table-scroll"><table><thead><tr><th>Time</th><th>Result</th><th>Duration</th><th>First content</th><th>Output rate</th></tr></thead><tbody>${recent || '<tr><td colspan="5">No requests yet.</td></tr>'}</tbody></table></div>
+        <h4>Recent sessions</h4><ul>${sessions || '<li>No sessions yet.</li>'}</ul>
+        <p class="settings-hint">Timings include network time. Output rate appears only when the server reports token counts. No prompts or responses are stored in these metrics.</p>`;
+    } catch (err) { els.dashboardContent.textContent = `Could not load dashboard: ${err.message}`; }
   }
 
   // Send prompt & stream SSE response
@@ -554,16 +574,14 @@
           if (!line.startsWith("data:")) continue;
           const payload = line.slice(5).trim();
           if (payload === "[DONE]") continue;
-          try {
-            const parsed = JSON.parse(payload);
-            const delta = parsed.choices?.[0]?.delta?.content || "";
-            if (delta) {
-              assistantMsg.content += delta;
-              renderAssistantBody(bodyEl, assistantMsg.content);
-              els.messages.scrollTop = els.messages.scrollHeight;
-            }
-          } catch {
-            // Ignore partial JSON frames
+          let parsed;
+          try { parsed = JSON.parse(payload); } catch { continue; }
+          if (parsed.error) throw new Error(parsed.error.message || "The stream was interrupted.");
+          const delta = parsed.choices?.[0]?.delta?.content || "";
+          if (delta) {
+            assistantMsg.content += delta;
+            renderAssistantBody(bodyEl, assistantMsg.content);
+            els.messages.scrollTop = els.messages.scrollHeight;
           }
         }
       }
@@ -575,7 +593,7 @@
       if (err.name === "AbortError") {
         assistantMsg.content += "\n\n*[Stopped]*";
       } else {
-        assistantMsg.content = `> [!WARNING]\n> **Request failed (${activeProvider}):** ${err.message}`;
+        assistantMsg.content += `\n\n> [!WARNING]\n> **Request failed (${activeProvider}):** ${err.message}`;
       }
       renderAssistantBody(bodyEl, assistantMsg.content);
     } finally {
@@ -599,7 +617,10 @@
     renderMessages();
   });
 
-  els.refreshStatusBtn.addEventListener("click", fetchStatus);
+  els.refreshStatusBtn.addEventListener("click", async () => {
+    try { await fetch("/api/quota/refresh", { method: "POST" }); } catch { /* status reports errors */ }
+    await fetchStatus();
+  });
   els.stopBtn.addEventListener("click", () => state.abortController?.abort());
 
   els.chatForm.addEventListener("submit", (e) => {
@@ -619,91 +640,50 @@
     }
   });
 
-  // Register Modal
-  els.registerModalBtn.addEventListener("click", () => {
-    els.regFeedback.textContent = "";
-    els.registerModal.classList.remove("hidden");
+  els.settingsOpen.addEventListener("click", () => {
+    const s = state.status.settings;
+    if (!s) return;
+    document.getElementById("budget-hours").value = s.weekly_budget_hours;
+    document.getElementById("warning-percent").value = s.warning_percent;
+    document.getElementById("idle-minutes").value = s.idle_seconds / 60;
+    document.getElementById("max-minutes").value = s.max_session_seconds / 60;
+    document.getElementById("block-budget").checked = s.block_at_budget;
+    document.getElementById("stop-budget").checked = s.stop_at_budget;
+    els.settingsFeedback.textContent = "";
+    els.settingsModal.classList.remove("hidden");
   });
-  els.modalCloseBtn.addEventListener("click", () => els.registerModal.classList.add("hidden"));
-  els.registerModal.addEventListener("click", (e) => {
-    if (e.target === els.registerModal) els.registerModal.classList.add("hidden");
+  els.settingsClose.addEventListener("click", () => els.settingsModal.classList.add("hidden"));
+  els.settingsModal.addEventListener("click", (e) => {
+    if (e.target === els.settingsModal) els.settingsModal.classList.add("hidden");
   });
-
-  els.regJson.addEventListener("input", () => {
-    try {
-      const parsed = JSON.parse(els.regJson.value);
-      if (parsed.provider) els.regProvider.value = parsed.provider.toLowerCase();
-      if (parsed.base_url) els.regUrl.value = parsed.base_url;
-      if (parsed.api_key) els.regKey.value = parsed.api_key;
-      if (parsed.model) els.regModel.value = parsed.model;
-    } catch {
-      // Wait for valid JSON
-    }
-  });
-
-  els.registerForm.addEventListener("submit", async (e) => {
+  els.settingsForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const name = els.regProvider.value;
-    els.regFeedback.textContent = "Saving...";
+    const value = (id) => Number(document.getElementById(id).value);
     try {
-      const resp = await fetch(`/providers/${encodeURIComponent(name)}/register`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          base_url: els.regUrl.value.trim(),
-          api_key: els.regKey.value.trim(),
-          model: els.regModel.value.trim(),
-        }),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      els.regFeedback.textContent = `Saved '${name}'.`;
+      const resp = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        weekly_budget_hours: value("budget-hours"), warning_percent: value("warning-percent"),
+        idle_seconds: value("idle-minutes") * 60, max_session_seconds: value("max-minutes") * 60,
+        block_at_budget: document.getElementById("block-budget").checked,
+        stop_at_budget: document.getElementById("stop-budget").checked,
+      }) });
+      if (!resp.ok) throw new Error("Please check the values and try again.");
+      els.settingsFeedback.textContent = "Settings saved.";
       await fetchStatus();
-      setTimeout(() => els.registerModal.classList.add("hidden"), 500);
-    } catch (err) {
-      els.regFeedback.textContent = `Error: ${err.message}`;
-    }
+    } catch (err) { els.settingsFeedback.textContent = err.message; }
   });
-
-  els.syncKaggleBtn.addEventListener("click", async () => {
-    els.regFeedback.textContent = "Syncing from Kaggle Datasets...";
-    try {
-      const resp = await fetch("/sync", { method: "POST" });
-      const data = await resp.json();
-      els.regFeedback.textContent = JSON.stringify(data);
-      await fetchStatus();
-    } catch (err) {
-      els.regFeedback.textContent = `Sync error: ${err.message}`;
-    }
+  els.dashboardOpen.addEventListener("click", async () => {
+    els.dashboardModal.classList.remove("hidden");
+    await renderDashboard();
   });
-
-  async function bootKaggle() {
-    showProviderAlert("");
-    try {
-      const resp = await fetch("/boot/kaggle", { method: "POST" });
-      const data = await resp.json();
-      if (!resp.ok) showProviderAlert(data.detail || "Boot failed");
-      await fetchStatus();
-    } catch (err) {
-      showProviderAlert(err.message);
-    }
-  }
-
-  async function sendHeartbeat() {
-    try {
-      await fetch("/heartbeat", { method: "POST" });
-    } catch {
-      // Ignore transient network errors
-    }
-  }
+  els.dashboardClose.addEventListener("click", () => els.dashboardModal.classList.add("hidden"));
+  els.dashboardModal.addEventListener("click", (e) => {
+    if (e.target === els.dashboardModal) els.dashboardModal.classList.add("hidden");
+  });
 
   // Init
   loadChats();
   renderChatList();
   renderMessages();
   fetchStatus();
-  sendHeartbeat();
-  setInterval(sendHeartbeat, 15000);
-  setInterval(() => {
-    if (state.status.booting) fetchStatus();
-  }, 5000);
+  setInterval(fetchStatus, 5000);
 })();

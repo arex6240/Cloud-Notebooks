@@ -1,102 +1,68 @@
-# Cloud-Notebooks — Private Uncensored LLM
+# Cloud-Notebooks
 
-Run and serve a private **Qwen3-14B Abliterated (`Q4_K_M`, 8.38 GB)** model on free **Kaggle (`GPU T4 x2`)** and **Google Colab (`T4`)** cloud GPUs with a local Web UI, CLI client, and OpenAI-compatible `/v1` API — without storing model weights on your PC.
+Run a private Qwen3-14B GGUF model on a Kaggle GPU and manage the temporary session from a local chat app. The controller starts the notebook, discovers its Cloudflare tunnel, tracks a local compute budget, reconnects when possible, and records performance metrics. Model weights stay on the cloud runtime.
 
-## Prerequisites
+## First-time setup
 
-- **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/) (or `pip`)
-- A **Kaggle account** (with API token/key from `https://www.kaggle.com/settings`) and/or a **Google Colab account**
+You need Python 3.11 or newer, internet access, a Kaggle account with GPU access, and a Kaggle API token or legacy username/key. Kaggle may require account verification or make GPUs unavailable depending on quota and demand.
 
----
+On Windows, double-click **`Start-Cloud-Notebooks.cmd`**. The launcher creates a Python environment when needed, installs dependencies, and runs the setup prompts. Enter your Kaggle username and token or key when asked. On later launches it opens the app without repeating setup.
 
-## Project Structure
-
-- `kaggle/kaggle_model_uploader.ipynb` — Optional one-time uploader that mirrors `bartowski/mlabonne_Qwen3-14B-abliterated-GGUF` directly into your Private Kaggle Model (`<your-kaggle-username>/qwen3-14b-abliterated-gguf`).
-- `kaggle/kaggle_inference_server.ipynb` — Serves the model on Kaggle `GPU T4 x2` via `llama.cpp` (`llama-server`) + Cloudflare Quick Tunnel, and publishes the live endpoint to your Private Kaggle Dataset (`<your-kaggle-username>/cloud-llm-endpoint`).
-- `colab/colab_inference_server.ipynb` — Serves the model on Google Colab `T4` (pulls from your Private Kaggle Model when Colab Secrets are set, or falls back to Hugging Face) and publishes to `<your-kaggle-username>/cloud-llm-endpoint-colab`.
-- `src/setup.py` — One-command setup and diagnostic CLI (`cloud-llm-init`).
-- `src/server.py` — Local FastAPI backend + Web UI (`cloud-llm-server`).
-- `src/client.py` — OpenAI-compatible CLI client for single prompts and interactive chat (`cloud-llm-chat`).
-- `colab-mcp/` — Optional upstream Colab MCP server (`https://github.com/googlecolab/colab-mcp.git`).
-- `.local/providers.json` — Local registry of active provider endpoints (git-ignored).
-
----
-
-## Quickstart
+For other systems, or if you prefer the command line:
 
 ```bash
-# 1. Clone the repo (include --recurse-submodules if you plan to use colab-mcp)
-git clone https://github.com/arex6240/Cloud-Notebooks.git
-cd Cloud-Notebooks
+python -m venv .venv
+# Activate .venv, then:
+pip install -e .
+cloud-llm-launch
+```
 
-# 2. Install dependencies
+The launcher opens the app in your browser. The first time you click **Start**, the private Kaggle notebook is created if it does not already exist. Kaggle secrets cannot be enabled by the local app: open the notebook using the link shown in the app and enable **`KAGGLE_USERNAME`** and **`KAGGLE_API_TOKEN`** (or **`KAGGLE_KEY`**) under **Add-ons → Secrets**. If the first run fails before secrets are enabled, return to the app and click **Retry**. Subsequent starts reuse the setup.
+
+The notebook can download the model from Hugging Face on first use. The optional [model uploader](src/resources/kaggle_model_uploader.ipynb) can instead save a private copy in Kaggle. No model weights are downloaded to the local computer.
+
+## Daily use
+
+1. Open the launcher and click **Start**. Startup can take several minutes, especially when the model must be downloaded or a GPU is queued.
+2. Send a message once the session says **Ready**. Open **View performance dashboard** for request timings and session history.
+3. Click **Stop** when finished. The app reports success only after it can verify the Kaggle notebook has stopped. If the result is unconfirmed, open the notebook from the app, cancel the session in Kaggle, and use **I verified it stopped** after checking it.
+
+The app attempts to rediscover a changed endpoint automatically. The notebook also retries a failed tunnel up to three times. A lost connection does not by itself prove that the GPU has stopped. If recovery cannot finish, the app shows the next action and a link to Kaggle.
+
+## Quota and session limits
+
+The sidebar shows a Kaggle quota snapshot when the authenticated quota service is reachable. Used, reserved, total, reset time, and snapshot age are shown separately. Available time is calculated from Kaggle's reported fields when they are present; unavailable or stale data is identified as such.
+
+The **local seven-day budget** is a separate elapsed-time estimate for sessions tracked by this app. It does not include other Kaggle notebooks, and it may include time when a submitted notebook has not yet received a GPU. An unconfirmed session continues to count until Kaggle confirms it stopped. Actual Kaggle quota can differ.
+
+In **Session settings**, configure the local budget and warning threshold, whether to block new starts or stop at the budget, the idle timeout, and a maximum session duration. The default idle timeout is 15 minutes and the maximum is two hours. An active chat request prevents idle shutdown; the maximum remains a hard safety limit. Remote limits apply on the next start and continue to apply if the local app closes. Kaggle can also terminate or limit sessions independently.
+
+## Performance and privacy
+
+The dashboard shows startup time, request counts and outcomes, response time, time to first content, and output rate when the server supplies token counts. Metrics contain no prompt or response text. Conversations remain in browser local storage; metrics and session history are stored locally in `.local/sessions.sqlite3`.
+
+The local API binds to a loopback address and rejects cross-origin browser requests. The notebook publishes its session key only after checking that an existing endpoint dataset is private; newly created Kaggle datasets are private by default. Kaggle credentials and the endpoint key are stored in local configuration files (`.env` and `.local/providers.json` in a source checkout); keep those files private. They are excluded from Git.
+
+When installed outside a checkout, the app stores its configuration under the user's local application-data directory. Set `CLOUD_NOTEBOOKS_HOME` before launch to choose another location.
+
+## CLI and diagnostics
+
+```bash
+cloud-llm-init           # repeat or repair setup
+cloud-llm-init --check   # check local configuration and Kaggle connectivity
+cloud-llm-chat --status
+cloud-llm-chat --prompt "Explain gradient descent"
+```
+
+`cloud-llm-chat` connects directly to the registered Kaggle endpoint; request metrics are collected for requests sent through the local web app. The remote model exposes an OpenAI-compatible `/v1` API. The local app exposes its own `/chat` and session-management API.
+
+If the model remains offline, check Kaggle GPU availability and quota, verify the notebook secrets and endpoint dataset privacy, then inspect the notebook logs. Setup accepts both `KAGGLE_API_TOKEN` and the legacy `KAGGLE_USERNAME`/`KAGGLE_KEY` credentials. See [`.env.example`](.env.example) for optional overrides.
+
+## Development
+
+```bash
 uv sync
-
-# 3. Configure .env, generate kaggle/kernel-metadata.json, and verify Kaggle auth
-uv run cloud-llm-init
-# Optional: push & start the Kaggle notebook immediately:
-# uv run cloud-llm-init --push
-# Optional: validate an existing setup:
-# uv run cloud-llm-init --check
-
-# 4. Start the local Web UI & API server (http://127.0.0.1:8787)
-uv run cloud-llm-server
+uv run pytest
 ```
 
-> **Note:** On first Kaggle setup, open `https://www.kaggle.com/code/<your-kaggle-username>/qwen3-14b-abliterated-server` and enable `KAGGLE_USERNAME` and `KAGGLE_KEY` under **Add-ons → Secrets** so the remote notebook can automatically publish its live tunnel URL to your private dataset.
-
----
-
-## Turning Cloud Providers On & Off
-
-### Kaggle (Supports Headless Auto-Boot)
-- **Start:** Opening the Web UI (`uv run cloud-llm-server`) automatically boots Kaggle when `AUTO_BOOT=1` (default) and Kaggle credentials are present, or click **Boot** in the sidebar. You can also run **Save Version → Save & Run All** in Kaggle UI (with **GPU T4 x2** and **Internet** enabled).
-- **Stop (saves GPU quota):** Click **Off** in the sidebar, stop the local server (`SHUTDOWN_ON_EXIT=1`), wait for idle auto-shutdown (`AUTO_SHUTDOWN_SECONDS=90`), or cancel the active session in Kaggle UI. The notebook also auto-exits after `KEEP_ALIVE_MINUTES = 30`.
-
-### Google Colab (Manual Tab Boot + Exclusive Switching)
-- Open `colab/colab_inference_server.ipynb` in Google Colab with a **T4 GPU** runtime and run all cells.
-- Add `KAGGLE_USERNAME` and `KAGGLE_KEY` in **Colab Secrets** for automatic endpoint sync, or paste the printed JSON into the Web UI's **Register Endpoint** modal (or run `uv run cloud-llm-chat --register endpoint.json`).
-- Switching between `kaggle` and `colab` in the Web UI shuts down the active provider first so you don't burn two GPU quotas at once.
-
----
-
-## Using the CLI & OpenAI-Compatible API
-
-### Interactive Chat (REPL)
-```bash
-uv run cloud-llm-chat
-```
-
-### Single Prompt
-```bash
-uv run cloud-llm-chat --prompt "Your prompt here"
-```
-
-### Optional Flags
-- `--provider kaggle|colab` — Target a specific registered provider.
-- `--fallback` — Fail over to another registered provider if the active one is offline.
-- `--status` — Print online/offline status for registered providers and exit.
-- `--system "..."` — Set a custom system prompt.
-- `--max-tokens 1024` — Max output tokens.
-- `--temperature 0.7` — Sampling temperature.
-
-### Environment Variables (Alternative to `.local/providers.json`)
-You can point any OpenAI-compatible SDK or `cloud-llm-chat` directly at a live tunnel:
-- `LLM_BASE_URL` = `https://<tunnel-id>.trycloudflare.com/v1`
-- `LLM_API_KEY` = `<session-api-key>`
-- `LLM_MODEL` = `qwen3-14b-abliterated`
-
----
-
-## Troubleshooting
-
-- **`cloud-llm-init --check` fails on Kaggle auth:** Verify `KAGGLE_USERNAME` and `KAGGLE_API_TOKEN` (or `KAGGLE_KEY` / `~/.kaggle/kaggle.json`) in `.env` and re-run `uv run cloud-llm-init`.
-- **Kaggle notebook runs but Web UI stays offline:** Check that `KAGGLE_USERNAME` and `KAGGLE_KEY` are toggled **ON** in Kaggle's **Add-ons → Secrets** on your server notebook so it can publish `endpoint.json` to `<username>/cloud-llm-endpoint`.
-- **`trycloudflare.com` connection fails briefly after boot:** Cloudflare Quick Tunnel DNS can take 10–30 seconds to propagate; the notebook retries its self-test automatically before staying online.
-- **Colab Boot button unavailable:** Google Colab does not offer a headless boot API — start the Colab notebook manually in your browser tab, then click **Sync** or register its endpoint JSON.
-
----
-
-## License
-
-MIT — see [LICENSE](LICENSE). The optional `colab-mcp/` submodule is licensed under Apache-2.0 (`colab-mcp/LICENSE`).
+The Kaggle notebooks and metadata template are packaged under [`src/resources`](src/resources), and the local UI lives under [`src/web`](src/web). The project is distributed under the [MIT license](LICENSE).
