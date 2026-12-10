@@ -77,7 +77,9 @@ def main() -> int:
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
-        if not raw or raw.lower() in {"exit", "quit"}:
+        if not raw:
+            continue
+        if raw.lower() in {"exit", "quit"}:
             return 0
         if raw == "/status":
             print_status(manager, active)
