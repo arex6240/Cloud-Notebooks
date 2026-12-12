@@ -9,5 +9,3 @@ __pycache__/
 build/
 dist/
 kaggle/kernel-metadata.json
-# A previous local Colab checkout may be retained without being part of this project.
-colab-mcp/

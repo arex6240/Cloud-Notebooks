@@ -1,6 +1,0 @@
-{
-  "name": "colab-mcp",
-  "displayName": "Colab MCP",
-  "description": "MCP server for bridging your local Antigravity agent to a Google Colab session in the browser.",
-  "repository": "https://github.com/googlecolab/colab-mcp"
-}
