@@ -155,6 +155,13 @@ def create_app(manager: ProviderManager | None = None, *, store: SessionStore | 
         controller.refresh_quota()
         return {"ok": True}
 
+    @app.post("/api/notebook/sync")
+    def sync_notebook() -> dict[str, Any]:
+        res = mgr.push_kaggle_kernel(db.settings(), execution_type="QuickSave")
+        if not res.get("ok"):
+            raise HTTPException(status_code=502, detail=res.get("detail", "Could not sync notebook to Kaggle."))
+        return res
+
     @app.get("/api/dashboard")
     def dashboard() -> dict[str, Any]:
         return db.dashboard()

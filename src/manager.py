@@ -246,7 +246,7 @@ class ProviderManager:
             "providers": providers_status,
         }
 
-    def push_kaggle_kernel(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    def push_kaggle_kernel(self, settings: dict[str, Any] | None = None, *, execution_type: str = "SaveAndRunAll") -> dict[str, Any]:
         """Push the Kaggle inference notebook via Kaggle REST API without waiting for boot."""
         if not self.has_kaggle_creds():
             return {
@@ -288,7 +288,7 @@ class ProviderManager:
             "enableGpu": meta["enable_gpu"],
             "enableInternet": meta["enable_internet"],
             "machineShape": meta.get("machine_shape", "NvidiaTeslaT4"),
-            "kernelExecutionType": "SaveAndRunAll",
+            "kernelExecutionType": execution_type,
         }
         resp = httpx.post(
             "https://www.kaggle.com/api/v1/kernels/push",

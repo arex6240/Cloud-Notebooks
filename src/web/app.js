@@ -417,7 +417,7 @@
     }
     card.append(info, buttons);
     els.providerCards.appendChild(card);
-    if (status.notebook_url && (status.state === "needs_attention" || status.stop_requested)) {
+    if (status.notebook_url) {
       const link = document.createElement("a");
       link.href = status.notebook_url;
       link.target = "_blank";
@@ -425,6 +425,29 @@
       link.className = "notebook-link";
       link.textContent = "Open notebook in Kaggle ↗";
       els.providerCards.appendChild(link);
+    }
+    if (status.credentials_configured && status.state !== "starting" && status.state !== "stopping") {
+      const syncBtn = document.createElement("button");
+      syncBtn.type = "button";
+      syncBtn.className = "mini-btn";
+      syncBtn.textContent = "Sync code to Kaggle";
+      syncBtn.title = "Upload the latest notebook code without starting a GPU queue";
+      syncBtn.addEventListener("click", async () => {
+        syncBtn.disabled = true;
+        syncBtn.textContent = "Syncing...";
+        try {
+          const resp = await fetch("/api/notebook/sync", { method: "POST" });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          showProviderAlert("Notebook synced to Kaggle. Click Save & Run All in Kaggle, then Start here.");
+        } catch (err) {
+          showProviderAlert(err.message);
+        } finally {
+          syncBtn.disabled = false;
+          syncBtn.textContent = "Sync code to Kaggle";
+        }
+      });
+      els.providerCards.appendChild(syncBtn);
     }
     if (status.stop_requested && status.state === "needs_attention") {
       const confirmed = document.createElement("button");

@@ -148,3 +148,20 @@ def test_kaggle_application_error_is_not_treated_as_success(tmp_path: Path, monk
     monkeypatch.setenv("KAGGLE_API_TOKEN", "private-local-token")
     monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json={"error": "bad input"}))
     assert manager.push_kaggle_kernel()["ok"] is False
+
+
+def test_sync_notebook_endpoint_uses_quick_save(tmp_path: Path, monkeypatch) -> None:
+    client, _, _ = make_client(tmp_path)
+    monkeypatch.setenv("KAGGLE_USERNAME", "alice")
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "private-local-token")
+    captured = {}
+
+    def post(_url, **kwargs):
+        captured.update(kwargs["json"])
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(httpx, "post", post)
+    resp = client.post("/api/notebook/sync")
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert captured["kernelExecutionType"] == "QuickSave"
