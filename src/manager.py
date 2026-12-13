@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -20,6 +22,7 @@ KAGGLE_NOTEBOOK_DIR = Path(__file__).resolve().parent / "resources"
 DEFAULT_PROVIDERS_PATH = ROOT_DIR / ".local" / "providers.json"
 LEGACY_ENDPOINT_PATH = ROOT_DIR / ".local" / "endpoint.json"
 DEFAULT_PROVIDER = "kaggle"
+SUPPORTED_PROVIDERS = ("kaggle", "modal")
 
 
 def _load_dotenv(env_path: Path, override: bool = False) -> dict[str, str]:
@@ -148,8 +151,8 @@ class ProviderManager:
         if self.providers_path.exists():
             reg = json.loads(self.providers_path.read_text(encoding="utf-8"))
             # Keep legacy entries on disk, but never select a retired provider.
-            reg["default"] = DEFAULT_PROVIDER
-            reg["active"] = DEFAULT_PROVIDER
+            reg["default"] = reg.get("default") if reg.get("default") in SUPPORTED_PROVIDERS else DEFAULT_PROVIDER
+            reg["active"] = reg.get("active") if reg.get("active") in SUPPORTED_PROVIDERS else DEFAULT_PROVIDER
             reg.setdefault("providers", {})
             return reg
 
@@ -184,14 +187,21 @@ class ProviderManager:
         set_active: bool = False,
         set_default: bool = False,
     ) -> dict[str, Any]:
-        """Insert or update a provider endpoint while preserving Kaggle as default."""
+        """Insert or update a supported provider endpoint."""
         name = str(provider_name or endpoint.get("provider") or DEFAULT_PROVIDER).lower()
-        if name != DEFAULT_PROVIDER:
-            raise ProviderError("Only Kaggle endpoints are supported.")
+        if name not in SUPPORTED_PROVIDERS:
+            raise ProviderError("Supported providers: kaggle, modal.")
         with self._registry_lock:
             reg = self.load_registry()
             reg.setdefault("providers", {})[name] = endpoint
-            reg["default"] = reg["active"] = DEFAULT_PROVIDER
+            if set_active:
+                reg["active"] = name
+            if set_default:
+                reg["default"] = name
+            if reg.get("default") not in SUPPORTED_PROVIDERS:
+                reg["default"] = DEFAULT_PROVIDER
+            if reg.get("active") not in SUPPORTED_PROVIDERS:
+                reg["active"] = DEFAULT_PROVIDER
             self.save_registry(reg)
             return reg
 
@@ -229,7 +239,7 @@ class ProviderManager:
         reg = self.load_registry()
         providers_status: dict[str, dict[str, Any]] = {}
         for name, ep in reg.get("providers", {}).items():
-            if name != DEFAULT_PROVIDER:
+            if name not in SUPPORTED_PROVIDERS:
                 continue
             providers_status[name] = {
                 "online": self.check_health(ep, timeout=timeout),
@@ -451,10 +461,61 @@ class ProviderManager:
                 results[name] = {"ok": False, "detail": "Could not download or validate the endpoint."}
         return results
 
+    def boot_modal(self, timeout_seconds: int = 300, *, on_stage=None, cancelled=None) -> dict[str, Any]:
+        """Warm up a deployed Modal endpoint (cold start happens on /models request)."""
+        modal_ep = self.load_registry().get("providers", {}).get("modal", {})
+        if not (modal_ep.get("base_url") and modal_ep.get("api_key")):
+            return {"ok": False, "detail": "Modal endpoint URL and API key are missing. Configure them in Session settings."}
+        self.booting_provider = "modal"
+        self.boot_error = None
+        try:
+            if on_stage:
+                on_stage("Waking up the Modal GPU container")
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                if cancelled and cancelled():
+                    return {"ok": False, "detail": "Start cancelled."}
+                remaining = max(5.0, deadline - time.monotonic())
+                if self.check_health(modal_ep, timeout=min(120.0, remaining)):
+                    return {"ok": True, "already_online": False, "base_url": modal_ep.get("base_url")}
+                if cancelled and cancelled():
+                    break
+                time.sleep(5)
+            return {"ok": False, "detail": "Modal endpoint did not become ready in time. Check `modal app logs`.", "uncertain": True}
+        except Exception:
+            return {"ok": False, "detail": "Could not reach the Modal endpoint.", "uncertain": True}
+        finally:
+            self.booting_provider = None
+
     def shutdown_provider(self, name: str = "kaggle", timeout: float = 20.0) -> dict[str, Any]:
-        """Request shutdown and require Kaggle confirmation before reporting success."""
+        """Request shutdown and require confirmation before reporting success."""
+        if name == "modal":
+            stopped_ids = _stop_modal_containers("cloud-notebooks-llm")
+            if stopped_ids is not None:
+                if stopped_ids:
+                    return {
+                        "ok": True,
+                        "detail": f"Stopped Modal container(s): {', '.join(stopped_ids)}.",
+                        "observed_endpoint": True,
+                    }
+                return {"ok": True, "detail": "No active Modal containers were running.", "observed_endpoint": False}
+            ep = self.load_registry().get("providers", {}).get("modal", {})
+            base_url = ep.get("base_url", "").rstrip("/")
+            if base_url:
+                origin = base_url[:-3] if base_url.endswith("/v1") else base_url
+                try:
+                    resp = httpx.post(
+                        f"{origin}/admin/shutdown",
+                        headers={"Authorization": f"Bearer {ep.get('api_key', '')}"},
+                        timeout=10.0,
+                    )
+                    if resp.status_code < 400:
+                        return {"ok": True, "detail": "Modal container shutdown requested.", "observed_endpoint": True}
+                except httpx.HTTPError:
+                    pass
+            return {"ok": True, "detail": "Modal scales to zero automatically when idle.", "observed_endpoint": False}
         if name != DEFAULT_PROVIDER:
-            raise ProviderError("Only Kaggle is supported.")
+            raise ProviderError("Supported providers: kaggle, modal.")
         reg = self.load_registry()
         providers = reg.get("providers", {})
         ep = providers.get(name, {})
@@ -485,8 +546,8 @@ class ProviderManager:
         if not providers:
             raise ProviderError("No providers configured. Register an endpoint first.")
         chosen = (provider or reg.get("active") or reg.get("default") or DEFAULT_PROVIDER).lower()
-        if chosen != DEFAULT_PROVIDER:
-            raise ProviderError("Only Kaggle is supported.")
+        if chosen not in SUPPORTED_PROVIDERS:
+            raise ProviderError("Supported providers: kaggle, modal.")
         if chosen not in providers:
             available = ", ".join(sorted(providers))
             raise ProviderError(f"Unknown provider '{chosen}'. Available: {available}")
@@ -543,6 +604,31 @@ class ProviderManager:
             for line in resp.iter_lines():
                 if line:
                     yield f"{line}\n\n".encode("utf-8")
+
+
+def _stop_modal_containers(app_name: str) -> list[str] | None:
+    """Stop active Modal containers for `app_name` via the Modal CLI. Returns None if CLI is unavailable."""
+    modal_bin = shutil.which("modal")
+    if not modal_bin:
+        return None
+    try:
+        res = subprocess.run([modal_bin, "container", "list", "--json"], capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            return None
+        containers = json.loads(res.stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    stopped: list[str] = []
+    for item in containers:
+        if item.get("app_name") != app_name:
+            continue
+        cid = item.get("container_id")
+        if not cid:
+            continue
+        stop_res = subprocess.run([modal_bin, "container", "stop", "-y", cid], capture_output=True, text=True, timeout=20)
+        if stop_res.returncode == 0:
+            stopped.append(cid)
+    return stopped
 
 
 def _post_chat_sync(

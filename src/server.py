@@ -10,7 +10,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 _ROOT = str(Path(__file__).resolve().parent.parent)
@@ -47,6 +47,7 @@ class StartRequest(BaseModel):
 
 
 class SettingsRequest(BaseModel):
+    provider: Literal["kaggle", "modal"] = "kaggle"
     weekly_budget_hours: float = Field(ge=0.1, le=168)
     warning_percent: int = Field(ge=1, le=100)
     block_at_budget: bool
@@ -56,6 +57,7 @@ class SettingsRequest(BaseModel):
 
 
 class EndpointRequest(BaseModel):
+    provider: Literal["kaggle", "modal"] = "kaggle"
     base_url: str
     api_key: str
     model: str = "qwen3-14b-abliterated"
@@ -175,7 +177,7 @@ def create_app(manager: ProviderManager | None = None, *, store: SessionStore | 
         parsed = urlsplit(body.base_url)
         if parsed.scheme != "https" or not parsed.hostname or not parsed.path.rstrip("/").endswith("/v1"):
             raise HTTPException(status_code=400, detail="Enter an HTTPS endpoint ending in /v1.")
-        mgr.register_endpoint({"provider": "kaggle", **body.model_dump(), "base_url": body.base_url.rstrip("/")})
+        mgr.register_endpoint({**body.model_dump(), "base_url": body.base_url.rstrip("/")}, provider_name=body.provider)
         return {"ok": True}
 
     @app.post("/chat")
@@ -183,8 +185,9 @@ def create_app(manager: ProviderManager | None = None, *, store: SessionStore | 
         started = time.monotonic()
         started_at = now_utc().isoformat()
         messages = [m.model_dump() for m in body.messages]
+        active_provider = str(db.settings().get("provider") or "kaggle").lower()
         try:
-            _, ep = mgr.resolve_endpoint(provider="kaggle")
+            _, ep = mgr.resolve_endpoint(provider=active_provider)
         except ProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
@@ -194,12 +197,12 @@ def create_app(manager: ProviderManager | None = None, *, store: SessionStore | 
         if not body.stream:
             outcome = "error"
             try:
-                used, reply = mgr.chat_completion(messages, provider="kaggle", max_tokens=body.max_tokens,
+                used, reply = mgr.chat_completion(messages, provider=active_provider, max_tokens=body.max_tokens,
                                                   temperature=body.temperature)
                 outcome = "success"
                 return {"provider": used, "content": reply}
             except ProviderError as exc:
-                raise HTTPException(status_code=502, detail="The Kaggle inference server could not answer.") from exc
+                raise HTTPException(status_code=502, detail=f"The {active_provider} inference server could not answer.") from exc
             finally:
                 controller.request_finished()
                 db.record_request(started_at, time.monotonic() - started, None, None, outcome)

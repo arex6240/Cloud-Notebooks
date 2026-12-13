@@ -38,6 +38,16 @@ class SessionController:
         self._recovery_attempts = 0
         self._next_recovery = 0.0
 
+    def active_provider(self) -> str:
+        provider = str(self.store.settings().get("provider") or "kaggle").lower()
+        return provider if provider in {"kaggle", "modal"} else "kaggle"
+
+    def _provider_configured(self, provider: str) -> bool:
+        if provider == "modal":
+            ep = self.manager.load_registry().get("providers", {}).get("modal", {})
+            return bool(ep.get("base_url") and ep.get("api_key"))
+        return self.manager.has_kaggle_creds()
+
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             state, detail, quota, active = self.state, self.detail, dict(self.quota), self.active_requests
@@ -47,10 +57,14 @@ class SessionController:
             except (TypeError, ValueError):
                 quota["stale"] = True
         settings = self.store.settings()
+        provider = self.active_provider()
         hours = self.store.app_hours()
         budget = settings["weekly_budget_hours"]
+        ep = self.manager.load_registry().get("providers", {}).get(provider, {})
         return {
-            "state": state, "detail": detail, "credentials_configured": self.manager.has_kaggle_creds(),
+            "provider": provider, "active": provider, "state": state, "detail": detail,
+            "credentials_configured": self._provider_configured(provider),
+            "modal_endpoint": {"base_url": ep.get("base_url", ""), "has_key": bool(ep.get("api_key"))} if provider == "modal" else None,
             "notebook_url": f"https://www.kaggle.com/code/{_kaggle_kernel_ref()}",
             "session": self.store.active_session(), "active_requests": active, "stop_requested": self.stop_requested,
             "quota": quota, "settings": settings, "app_hours_7d": hours,
@@ -81,20 +95,25 @@ class SessionController:
                 return {"state": self.state, "detail": self.detail}
             if self.stop_requested and self.store.active_session():
                 raise SessionError("The previous stop is unconfirmed. Check Kaggle or retry Stop before starting.")
-            if not self.manager.has_kaggle_creds():
-                raise SessionError("Kaggle credentials are missing. Run the setup command first.")
+            provider = self.active_provider()
+            if not self._provider_configured(provider):
+                msg = ("Modal endpoint URL and API key are missing. Configure them in Session settings."
+                       if provider == "modal" else "Kaggle credentials are missing. Run the setup command first.")
+                raise SessionError(msg)
             settings = self.store.settings()
             hours = self.store.app_hours()
             if settings["block_at_budget"] and hours >= settings["weekly_budget_hours"] and not override_budget:
                 raise SessionError("Your local seven-day budget is exhausted. Increase it or explicitly start anyway.")
             lease_owner = uuid.uuid4().hex
             if not self.store.acquire_start_lease(lease_owner, time.time()):
-                raise SessionError("Another app instance is already starting the Kaggle notebook.")
+                raise SessionError("Another app instance is already starting the session.")
             self.cancel.clear()
             self.stop_requested = False
             self._submitted = self._run_seen = False
             self._recovery_attempts, self._next_recovery = 0, 0.0
-            self.state, self.detail = "starting", "Checking Kaggle and any existing session."
+            self.state, self.detail = "starting", (
+                "Waking up the Modal GPU container." if provider == "modal" else "Checking Kaggle and any existing session."
+            )
             self.boot_thread = threading.Thread(target=self._boot, args=(settings, lease_owner), daemon=True)
             self.boot_thread.start()
             return {"state": self.state, "detail": self.detail}
@@ -115,10 +134,14 @@ class SessionController:
                 if self.state != "stopping":
                     self.detail = message
 
+        provider = str(settings.get("provider") or "kaggle").lower()
         try:
-            result = self.manager.boot_kaggle(settings=settings, on_stage=stage, cancelled=self.cancel.is_set)
+            if provider == "modal":
+                result = self.manager.boot_modal(on_stage=stage, cancelled=self.cancel.is_set)
+            else:
+                result = self.manager.boot_kaggle(settings=settings, on_stage=stage, cancelled=self.cancel.is_set)
         except Exception:
-            result = {"ok": False, "uncertain": True, "detail": "Could not complete startup; check Kaggle before retrying."}
+            result = {"ok": False, "uncertain": True, "detail": "Could not complete startup; check the provider before retrying."}
         finally:
             self.store.release_start_lease(lease_owner)
         with self.lock:
@@ -126,10 +149,10 @@ class SessionController:
                 return
             if result.get("ok"):
                 if session_id is None:
-                    ep = self.manager.load_registry().get("providers", {}).get("kaggle", {})
+                    ep = self.manager.load_registry().get("providers", {}).get(provider, {})
                     session_id = self.store.begin_session(ep.get("started_at"))
                 self.store.update_session(session_id, "ready", boot_seconds=time.monotonic() - began)
-                self.state, self.detail = "ready", "Connected to the Kaggle model."
+                self.state, self.detail = "ready", f"Connected to the {provider.capitalize()} model."
                 self.last_activity = time.monotonic()
                 self._recovery_attempts, self._next_recovery = 0, 0.0
             else:
@@ -154,10 +177,11 @@ class SessionController:
         worker = self.boot_thread
         if worker and worker.is_alive() and worker is not threading.current_thread():
             worker.join()
+        provider = self.active_provider()
         try:
-            result = self.manager.shutdown_provider("kaggle")
+            result = self.manager.shutdown_provider(provider)
         except Exception:
-            result = {"ok": False, "detail": "Stop unconfirmed. Check and cancel the notebook in Kaggle."}
+            result = {"ok": False, "detail": "Stop unconfirmed. Check and cancel the session in the provider dashboard."}
         with self.lock:
             # A submission can be accepted while its status still describes the previous run.
             ambiguous = self._submitted and not self._run_seen and not result.get("observed_endpoint")
@@ -210,7 +234,10 @@ class SessionController:
                     return
                 if time.monotonic() < self._next_recovery:
                     return
-        ep = self.manager.load_registry().get("providers", {}).get("kaggle", {})
+        provider = self.active_provider()
+        if provider == "modal" and not active and state == "stopped":
+            return
+        ep = self.manager.load_registry().get("providers", {}).get(provider, {})
         healthy = bool(ep and self.manager.check_health(ep, timeout=3.0))
         with self.lock:
             if self.state in {"starting", "stopping"}:
@@ -224,10 +251,17 @@ class SessionController:
                 if not self.stop_requested:
                     self.store.update_session(active["id"], "ready")
                 if self.stop_requested:
-                    self.state, self.detail = "needs_attention", "The notebook is still reachable after Stop. Retry Stop or cancel it in Kaggle."
+                    self.state, self.detail = "needs_attention", "The session is still reachable after Stop. Retry Stop or cancel it manually."
                 elif self.state not in {"starting", "stopping"}:
-                    self.state, self.detail = "ready", "Connected to the Kaggle model."
+                    self.state, self.detail = "ready", f"Connected to the {provider.capitalize()} model."
                     self._recovery_attempts, self._next_recovery = 0, 0.0
+        elif active and provider == "modal":
+            with self.lock:
+                if self.state in {"starting", "stopping"}:
+                    return
+                self.store.update_session(active["id"], "stopped", ended=True, confirmed=True)
+                self.state, self.detail = "stopped", "Modal container scaled to zero."
+                self.stop_requested = False
         elif active:
             with self.lock:
                 if self.state in {"starting", "stopping"}:

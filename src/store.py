@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_SETTINGS = {
+    "provider": "kaggle",
     "weekly_budget_hours": 30.0,
     "warning_percent": 80,
     "block_at_budget": True,

@@ -165,3 +165,63 @@ def test_sync_notebook_endpoint_uses_quick_save(tmp_path: Path, monkeypatch) -> 
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
     assert captured["kernelExecutionType"] == "QuickSave"
+
+
+def test_modal_provider_endpoint_registration_boot_and_chat(tmp_path: Path, monkeypatch) -> None:
+    client, manager, _ = make_client(tmp_path)
+    assert client.post("/api/endpoint", json={
+        "provider": "modal",
+        "base_url": "https://ws--cloud-notebooks-llm-modelserver-web.modal.run/v1",
+        "api_key": "sk-modal-test",
+    }).status_code == 200
+    assert client.post("/api/settings", json={
+        "provider": "modal",
+        "weekly_budget_hours": 10,
+        "warning_percent": 80,
+        "block_at_budget": True,
+        "stop_at_budget": False,
+        "idle_seconds": 900,
+        "max_session_seconds": 3600,
+    }).status_code == 200
+    snap = client.get("/api/session").json()
+    assert snap["provider"] == "modal"
+    assert snap["credentials_configured"] is True
+
+    monkeypatch.setattr(manager, "check_health", lambda ep, timeout=5.0: ep.get("base_url", "").startswith("https://ws--"))
+    boot_res = manager.boot_modal()
+    assert boot_res["ok"] is True
+
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json={
+        "choices": [{"message": {"content": "modal ok"}}]
+    }))
+    chat = client.post("/chat", json={"messages": [{"role": "user", "content": "hi"}], "stream": False})
+    assert chat.status_code == 200
+    assert chat.json() == {"provider": "modal", "content": "modal ok"}
+    assert manager.shutdown_provider("modal")["ok"] is True
+
+    # Verify Modal CLI container stop is invoked when modal CLI reports an active container.
+    import src.manager as mgr_mod
+    stop_calls = []
+    monkeypatch.setattr(mgr_mod.shutil, "which", lambda name: "modal" if name == "modal" else None)
+
+    def fake_run(cmd, **_kwargs):
+        stop_calls.append(cmd)
+        if cmd[1:4] == ["container", "list", "--json"]:
+            return type("R", (), {"returncode": 0, "stdout": json.dumps([
+                {"container_id": "ta-123", "app_name": "cloud-notebooks-llm"},
+                {"container_id": "ta-other", "app_name": "other-app"},
+            ])})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
+
+    monkeypatch.setattr(mgr_mod.subprocess, "run", fake_run)
+    res = manager.shutdown_provider("modal")
+    assert res["ok"] is True
+    assert "ta-123" in res["detail"]
+    assert ["modal", "container", "stop", "-y", "ta-123"] in stop_calls
+    assert ["modal", "container", "stop", "-y", "ta-other"] not in stop_calls
+
+    # Stopped Modal session must not be health-polled (which would trigger a cold start).
+    called = []
+    monkeypatch.setattr(manager, "check_health", lambda *_args, **_kwargs: called.append(True) or False)
+    client.app.state.controller.poll()
+    assert called == []

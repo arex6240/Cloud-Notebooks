@@ -374,8 +374,9 @@
 
   function renderProviderPanel() {
     const status = state.status;
+    const provider = status.provider || status.active || "kaggle";
     const ready = status.state === "ready";
-    els.activePill.textContent = `kaggle · ${(status.state || "stopped").replaceAll("_", " ").toUpperCase()}`;
+    els.activePill.textContent = `${provider} · ${(status.state || "stopped").replaceAll("_", " ").toUpperCase()}`;
     els.activePill.className = `provider-pill ${ready ? "online" : "offline"}`;
     els.providerCards.replaceChildren();
     const card = document.createElement("div");
@@ -417,7 +418,7 @@
     }
     card.append(info, buttons);
     els.providerCards.appendChild(card);
-    if (status.notebook_url) {
+    if (provider === "kaggle" && status.notebook_url) {
       const link = document.createElement("a");
       link.href = status.notebook_url;
       link.target = "_blank";
@@ -426,7 +427,7 @@
       link.textContent = "Open notebook in Kaggle ↗";
       els.providerCards.appendChild(link);
     }
-    if (status.credentials_configured && status.state !== "starting" && status.state !== "stopping") {
+    if (provider === "kaggle" && status.credentials_configured && status.state !== "starting" && status.state !== "stopping") {
       const syncBtn = document.createElement("button");
       syncBtn.type = "button";
       syncBtn.className = "mini-btn";
@@ -463,7 +464,11 @@
       els.providerCards.appendChild(confirmed);
     }
     let warning = "";
-    if (!status.credentials_configured) warning = "Run the first-time setup in the launcher to configure Kaggle.";
+    if (!status.credentials_configured) {
+      warning = provider === "modal"
+        ? "Add your Modal endpoint URL and API key in Session settings."
+        : "Run the first-time setup in the launcher to configure Kaggle.";
+    }
     else if (status.budget_warning) warning = "The local seven-day usage estimate is close to or above your budget.";
     else if (status.quota?.available && !status.quota.stale && status.quota.remaining_hours != null && status.quota.remaining_hours < 1) {
       warning = "Kaggle reports less than one hour of unreserved GPU quota in its latest snapshot.";
@@ -663,9 +668,22 @@
     }
   });
 
+  const providerSelect = document.getElementById("provider-select");
+  const modalFields = document.getElementById("modal-config-fields");
+  const toggleModalFields = () => {
+    const isModal = providerSelect.value === "modal";
+    modalFields.classList.toggle("hidden", !isModal);
+    modalFields.style.display = isModal ? "flex" : "none";
+  };
+  providerSelect.addEventListener("change", toggleModalFields);
+
   els.settingsOpen.addEventListener("click", () => {
     const s = state.status.settings;
     if (!s) return;
+    providerSelect.value = s.provider || "kaggle";
+    document.getElementById("modal-base-url").value = state.status.modal_endpoint?.base_url || "";
+    document.getElementById("modal-api-key").value = "";
+    toggleModalFields();
     document.getElementById("budget-hours").value = s.weekly_budget_hours;
     document.getElementById("warning-percent").value = s.warning_percent;
     document.getElementById("idle-minutes").value = s.idle_seconds / 60;
@@ -682,8 +700,25 @@
   els.settingsForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const value = (id) => Number(document.getElementById(id).value);
+    const provider = providerSelect.value;
     try {
+      if (provider === "modal") {
+        const baseUrl = document.getElementById("modal-base-url").value.trim();
+        const apiKey = document.getElementById("modal-api-key").value.trim();
+        if (baseUrl && apiKey) {
+          const epResp = await fetch("/api/endpoint", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ provider: "modal", base_url: baseUrl, api_key: apiKey }),
+          });
+          if (!epResp.ok) {
+            const epErr = await epResp.json().catch(() => ({}));
+            throw new Error(epErr.detail || "Invalid Modal endpoint URL or API key.");
+          }
+        }
+      }
       const resp = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        provider,
         weekly_budget_hours: value("budget-hours"), warning_percent: value("warning-percent"),
         idle_seconds: value("idle-minutes") * 60, max_session_seconds: value("max-minutes") * 60,
         block_at_budget: document.getElementById("block-budget").checked,
