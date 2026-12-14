@@ -490,8 +490,15 @@ class ProviderManager:
     def shutdown_provider(self, name: str = "kaggle", timeout: float = 20.0) -> dict[str, Any]:
         """Request shutdown and require confirmation before reporting success."""
         if name == "modal":
-            stopped_ids = _stop_modal_containers("cloud-notebooks-llm")
-            if stopped_ids is not None:
+            cli_result = _stop_modal_containers("cloud-notebooks-llm")
+            if cli_result is not None:
+                stopped_ids, failed_count = cli_result
+                if failed_count:
+                    return {
+                        "ok": False,
+                        "detail": "Modal stop unconfirmed. Retry Stop or verify active containers in Modal.",
+                        "observed_endpoint": False,
+                    }
                 if stopped_ids:
                     return {
                         "ok": True,
@@ -509,11 +516,19 @@ class ProviderManager:
                         headers={"Authorization": f"Bearer {ep.get('api_key', '')}"},
                         timeout=10.0,
                     )
-                    if resp.status_code < 400:
-                        return {"ok": True, "detail": "Modal container shutdown requested.", "observed_endpoint": True}
+                    if 200 <= resp.status_code < 300:
+                        return {
+                            "ok": False,
+                            "detail": "Modal shutdown requested but unconfirmed. Verify active containers in Modal.",
+                            "observed_endpoint": True,
+                        }
                 except httpx.HTTPError:
                     pass
-            return {"ok": True, "detail": "Modal scales to zero automatically when idle.", "observed_endpoint": False}
+            return {
+                "ok": False,
+                "detail": "Modal stop unconfirmed. Verify active containers in Modal.",
+                "observed_endpoint": False,
+            }
         if name != DEFAULT_PROVIDER:
             raise ProviderError("Supported providers: kaggle, modal.")
         reg = self.load_registry()
@@ -606,8 +621,8 @@ class ProviderManager:
                     yield f"{line}\n\n".encode("utf-8")
 
 
-def _stop_modal_containers(app_name: str) -> list[str] | None:
-    """Stop active Modal containers for `app_name` via the Modal CLI. Returns None if CLI is unavailable."""
+def _stop_modal_containers(app_name: str) -> tuple[list[str], int] | None:
+    """Return successfully stopped IDs and a failure count, or None if listing failed."""
     modal_bin = shutil.which("modal")
     if not modal_bin:
         return None
@@ -615,20 +630,34 @@ def _stop_modal_containers(app_name: str) -> list[str] | None:
         res = subprocess.run([modal_bin, "container", "list", "--json"], capture_output=True, text=True, timeout=15)
         if res.returncode != 0:
             return None
-        containers = json.loads(res.stdout or "[]")
+        containers = json.loads(res.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+    if not isinstance(containers, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("app_name"), str) for item in containers
+    ):
+        return None
     stopped: list[str] = []
+    failed_count = 0
     for item in containers:
         if item.get("app_name") != app_name:
             continue
         cid = item.get("container_id")
-        if not cid:
+        if not isinstance(cid, str) or not cid:
+            failed_count += 1
             continue
-        stop_res = subprocess.run([modal_bin, "container", "stop", "-y", cid], capture_output=True, text=True, timeout=20)
+        try:
+            stop_res = subprocess.run(
+                [modal_bin, "container", "stop", "-y", cid], capture_output=True, text=True, timeout=20
+            )
+        except (OSError, subprocess.SubprocessError):
+            failed_count += 1
+            continue
         if stop_res.returncode == 0:
             stopped.append(cid)
-    return stopped
+        else:
+            failed_count += 1
+    return stopped, failed_count
 
 
 def _post_chat_sync(

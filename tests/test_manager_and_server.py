@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import time
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from src.manager import ProviderManager
@@ -197,7 +200,6 @@ def test_modal_provider_endpoint_registration_boot_and_chat(tmp_path: Path, monk
     chat = client.post("/chat", json={"messages": [{"role": "user", "content": "hi"}], "stream": False})
     assert chat.status_code == 200
     assert chat.json() == {"provider": "modal", "content": "modal ok"}
-    assert manager.shutdown_provider("modal")["ok"] is True
 
     # Verify Modal CLI container stop is invoked when modal CLI reports an active container.
     import src.manager as mgr_mod
@@ -225,3 +227,65 @@ def test_modal_provider_endpoint_registration_boot_and_chat(tmp_path: Path, monk
     monkeypatch.setattr(manager, "check_health", lambda *_args, **_kwargs: called.append(True) or False)
     client.app.state.controller.poll()
     assert called == []
+
+
+@pytest.mark.parametrize("stop_failure", ["nonzero", "timeout", "partial", "unavailable", "blank-list"])
+def test_modal_failed_stop_remains_unconfirmed(tmp_path: Path, monkeypatch, stop_failure: str) -> None:
+    client, manager, store = make_client(tmp_path)
+    controller = client.app.state.controller
+    store.save_settings({"provider": "modal"})
+    manager.register_endpoint({"provider": "modal", "base_url": "https://test.modal.run/v1",
+                               "api_key": "test-key", "model": "test-model"})
+    store.begin_session()
+    monkeypatch.setattr(controller, "refresh_quota", lambda: None)
+    import src.manager as mgr_mod
+
+    monkeypatch.setattr(mgr_mod.shutil, "which", lambda _: None if stop_failure == "unavailable" else "modal")
+    health_calls = []
+    monkeypatch.setattr(manager, "check_health", lambda *args, **kwargs: health_calls.append(True) or False)
+    shutdown_calls = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kwargs: shutdown_calls.append(url) or httpx.Response(200))
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[2] == "list":
+            if stop_failure == "blank-list":
+                return subprocess.CompletedProcess(cmd, 0, stdout="")
+            ids = ["ta-failed", "ta-stopped"] if stop_failure == "partial" else ["ta-failed"]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([
+                {"container_id": cid, "app_name": "cloud-notebooks-llm"} for cid in ids
+            ]))
+        if stop_failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 20)
+        return subprocess.CompletedProcess(cmd, 1 if cmd[-1] == "ta-failed" else 0)
+
+    monkeypatch.setattr(mgr_mod.subprocess, "run", fake_run)
+    response = client.post("/api/session/stop")
+    assert response.status_code == 200
+    for _ in range(100):
+        snapshot = client.get("/api/session").json()
+        if snapshot["state"] != "stopping":
+            break
+        time.sleep(0.01)
+
+    assert snapshot["state"] == "needs_attention"
+    assert snapshot["stop_requested"] is True
+    assert snapshot["session"]["status"] == "stop_unconfirmed"
+    assert "Modal" in snapshot["detail"]
+    used_fallback = stop_failure in {"unavailable", "blank-list"}
+    assert shutdown_calls == (["https://test.modal.run/admin/shutdown"] if used_fallback else [])
+    controller.poll()
+    restarted = type(controller)(manager, store)
+    restarted.poll()
+    assert restarted.snapshot()["state"] == "needs_attention"
+    assert health_calls == []
+    assert store.active_session()["status"] == "stop_unconfirmed"
+    assert client.post("/api/session/start").status_code == 409
+
+    # A fresh CLI listing with no matching container can confirm a retry.
+    monkeypatch.setattr(mgr_mod.shutil, "which", lambda _: "modal")
+    monkeypatch.setattr(mgr_mod.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, stdout='[{"container_id":"ta-other","app_name":"other-app"}]'
+    ))
+    controller._stop()
+    assert controller.snapshot()["state"] == "stopped"
+    assert store.active_session() is None

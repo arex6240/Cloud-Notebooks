@@ -30,6 +30,8 @@ class SessionController:
         self.stop_requested = bool(existing and existing["status"] in {"stop_unconfirmed", "stop_ambiguous"})
         self.state = "recovering" if existing else "stopped"
         self.detail = "Checking the previous session." if self.state == "recovering" else "Ready to start."
+        if self.stop_requested and self.active_provider() == "modal":
+            self.state, self.detail = "needs_attention", "Modal stop unconfirmed. Verify active containers in Modal."
         self.quota: dict[str, Any] = {"available": False, "error": "Quota has not been checked yet."}
         self.last_activity = time.monotonic()
         self.active_requests = 0
@@ -94,7 +96,7 @@ class SessionController:
             if self.state in {"starting", "ready", "stopping"}:
                 return {"state": self.state, "detail": self.detail}
             if self.stop_requested and self.store.active_session():
-                raise SessionError("The previous stop is unconfirmed. Check Kaggle or retry Stop before starting.")
+                raise SessionError(f"The previous stop is unconfirmed. Check {self.active_provider().capitalize()} or retry Stop before starting.")
             provider = self.active_provider()
             if not self._provider_configured(provider):
                 msg = ("Modal endpoint URL and API key are missing. Configure them in Session settings."
@@ -169,7 +171,7 @@ class SessionController:
                 return {"state": self.state, "detail": self.detail}
             self.cancel.set()
             self.stop_requested = True
-            self.state, self.detail = "stopping", "Requesting shutdown and checking Kaggle."
+            self.state, self.detail = "stopping", f"Requesting shutdown and checking {self.active_provider().capitalize()}."
             threading.Thread(target=self._stop, daemon=True).start()
             return {"state": self.state, "detail": self.detail}
 
@@ -207,7 +209,8 @@ class SessionController:
             if active:
                 self.store.update_session(active["id"], "user_confirmed_stop", ended=True, confirmed=True)
             self.stop_requested = False
-            self.state, self.detail = "stopped", "You confirmed the Kaggle notebook is stopped."
+            target = "Modal container" if self.active_provider() == "modal" else "Kaggle notebook"
+            self.state, self.detail = "stopped", f"You confirmed the {target} is stopped."
 
     def request_started(self) -> None:
         with self.lock:
@@ -235,16 +238,23 @@ class SessionController:
                 if time.monotonic() < self._next_recovery:
                     return
         provider = self.active_provider()
-        if provider == "modal" and not active and state == "stopped":
-            return
+        if provider == "modal":
+            with self.lock:
+                # Probing inference can wake Modal; even a failed probe cannot confirm a stop.
+                if self.stop_requested or self.state == "stopped":
+                    return
         ep = self.manager.load_registry().get("providers", {}).get(provider, {})
         healthy = bool(ep and self.manager.check_health(ep, timeout=3.0))
         with self.lock:
-            if self.state in {"starting", "stopping"}:
+            if self.state in {"starting", "stopping"} or (
+                provider == "modal" and (self.stop_requested or self.state == "stopped")
+            ):
                 return
         if healthy:
             with self.lock:
-                if self.state in {"starting", "stopping"}:
+                if self.state in {"starting", "stopping"} or (
+                    provider == "modal" and (self.stop_requested or self.state == "stopped")
+                ):
                     return
                 if not active:
                     active = {"id": self.store.begin_session(ep.get("started_at"))}
@@ -257,7 +267,7 @@ class SessionController:
                     self._recovery_attempts, self._next_recovery = 0, 0.0
         elif active and provider == "modal":
             with self.lock:
-                if self.state in {"starting", "stopping"}:
+                if self.stop_requested or self.state in {"starting", "stopping", "stopped"}:
                     return
                 self.store.update_session(active["id"], "stopped", ended=True, confirmed=True)
                 self.state, self.detail = "stopped", "Modal container scaled to zero."

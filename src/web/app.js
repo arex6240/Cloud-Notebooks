@@ -456,7 +456,9 @@
       confirmed.className = "mini-btn";
       confirmed.textContent = "I verified it stopped";
       confirmed.addEventListener("click", async () => {
-        if (!window.confirm("Have you checked Kaggle and confirmed that the notebook is stopped?")) return;
+        const target = status.provider === "modal" ? "Modal and confirmed that the containers are stopped"
+          : "Kaggle and confirmed that the notebook is stopped";
+        if (!window.confirm(`Have you checked ${target}?`)) return;
         const response = await fetch("/api/session/confirm-stopped", { method: "POST" });
         if (!response.ok) showProviderAlert("Could not record the confirmation.");
         await fetchStatus();
